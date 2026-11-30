@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [验证说明](../VALIDATION.md)
 
-待实施功能见 [识别与任务流程开发方案](RECOGNITION-WORKFLOW-DEVELOPMENT.zh-CN.md)，包括类型默认服务、MinerU 批量切片、页码与大纲、附件命名、任务排队、侧栏更新提示，以及配置备份的本机命名与数量管理。
+识别与任务流程开发方案（本地 `docs/RECOGNITION-WORKFLOW-DEVELOPMENT.zh-CN.md`，不随仓库发布）记录了类型默认服务、MinerU 批量切片、页码与大纲、附件命名、任务排队、侧栏更新提示，以及配置备份的本机命名与数量管理。
 
 ## 环境
 

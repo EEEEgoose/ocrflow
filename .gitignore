@@ -12,3 +12,12 @@ node_modules/
 !.env.example
 /.idea/
 /.vscode/
+
+# docs: only publish user guides, deployment files, screenshots and release notes; design notes stay local.
+/docs/*
+!/docs/DEVELOPMENT.md
+!/docs/OCR-PROGRESS-DEPLOYMENT.zh-CN.md
+!/docs/CONFIGURATION-SYNC.zh-CN.md
+!/docs/mineru/
+!/docs/screenshots/
+!/docs/releases/

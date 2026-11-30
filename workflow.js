@@ -1021,12 +1021,18 @@ Object.assign(DocFlow, {
 		let zip = Components.classes["@mozilla.org/libjar/zip-reader;1"].createInstance(Components.interfaces.nsIZipReader);
 		try {
 			zip.open(this.pathToNSIFile(path));
-			return await this.inlineStoredImagesInMarkdownAttachment({ markdownText, markdownPath:path, signal,
+			let { missingImages, ...result } = await this.inlineStoredImagesInMarkdownAttachment({ markdownText, markdownPath:path, signal,
 				archive:{ zipReader:zip, tempDir, entryMap:this.buildArchiveEntryMap(zip), markdownEntryName:"" } });
+			return missingImages.length ? { ...result, warning:this.epubMissingImageWarning(missingImages) } : result;
 		} finally {
 			try { zip.close(); } catch (_) {}
 			await IOUtils.remove(tempDir, { recursive:true }).catch(() => {});
 		}
+	},
+
+	epubMissingImageWarning(references) {
+		if (!references?.length) return null;
+		return `已保存正文，EPUB 中有 ${references.length} 张图片未找到（${references.slice(0, 3).join(", ")}${references.length > 3 ? ", …" : ""}）`;
 	},
 
 	async readEPUBForMarkItDown(path, signal) {
@@ -1052,19 +1058,23 @@ Object.assign(DocFlow, {
 				let value = Array.from(opf.getElementsByTagNameNS("http://purl.org/dc/elements/1.1/", field), node => node.textContent.trim()).filter(Boolean).join(", ");
 				if (value) metadata.push(`**${label}:** ${value}`);
 			}
-			let bodies = [];
+			let bodies = [], originals = new Map(), missingImages = new Map();
 			for (let href of spine) {
 				let name = this.resolveArchiveReference(opfPath, href);
 				let chapter = parser.parseFromString(await read(name), "text/html");
 				for (let image of chapter.querySelectorAll("img[src]")) {
 					let src = image.getAttribute("src");
-					if (!this.isExternalResourceURL(src)) image.setAttribute("src", this.resolveArchiveReference(name, src));
+					if (this.isExternalResourceURL(src)) continue;
+					let entry = this.resolveArchiveReference(name, src);
+					if (!originals.has(entry.toLowerCase())) originals.set(entry.toLowerCase(), src);
+					image.setAttribute("src", entry);
 				}
 				bodies.push(`<section>${chapter.body.innerHTML}</section>`);
 			}
 			let inlined = await this.inlineArchiveImagesInMarkdown({ markdownText: bodies.join("\n"), markdownEntryName: "",
-				zipReader: zip, tempDir, entryMap: this.buildArchiveEntryMap(zip) });
-			return { metadata: metadata.join("\n"), html: inlined.markdownText, embeddedImages: inlined.embeddedImages, chapters: spine.length };
+				zipReader: zip, tempDir, entryMap: this.buildArchiveEntryMap(zip), missingImages });
+			return { metadata: metadata.join("\n"), html: inlined.markdownText, embeddedImages: inlined.embeddedImages, chapters: spine.length,
+				missingImages: Array.from(missingImages, ([key, entry]) => originals.get(key) || entry) };
 		} finally {
 			try { zip.close(); } catch (_) {}
 			await IOUtils.remove(tempDir, { recursive: true }).catch(() => {});
@@ -1109,7 +1119,8 @@ Object.assign(DocFlow, {
 			markdown.push(await OCRFlowMarkItDown.convert(connection, `data:text/html;base64,${this.bytesToBase64(new TextEncoder().encode(html))}`));
 		}
 		if (!markdown.some(text => text.trim())) throw new Error("MarkItDown 未返回 EPUB 正文。");
-		return { markdownText: this.normalizeEPUBDocumentLinks([source.metadata, ...markdown].filter(Boolean).join("\n\n")), embeddedImages: source.embeddedImages || [] };
+		let warning = this.epubMissingImageWarning(source.missingImages);
+		return { markdownText: this.normalizeEPUBDocumentLinks([source.metadata, ...markdown].filter(Boolean).join("\n\n")), embeddedImages: source.embeddedImages || [], ...(warning && { warning }) };
 	},
 
 	async parseWithVision(attachment, settings, options) {

@@ -865,7 +865,7 @@ var OCRFlowEnglish = {
   "{0} / {1} 页": "{0} / {1} pages",
   "{0} / {1} 段": "{0} / {1} paragraphs",
   "依据：": "Evidence: ",
-  "EPUB 图片未找到：{0}（已检查书内图片资源）": "EPUB image not found: {0} (checked resources inside the book)",
+  "已保存正文，EPUB 中有 {0} 张图片未找到（{1}）": "Text saved; {0} image(s) in the EPUB could not be found ({1})",
   "EPUB 需要 MarkItDown，请先在识别服务中配置。": "EPUB requires MarkItDown. Configure it under Recognition first.",
   "默认服务设置": "Default recognition services",
   "PDF识别服务": "PDF recognition service",
@@ -1077,5 +1077,7 @@ var OCRFlowEnglish = {
   "已生成新令牌，原令牌已失效": "New token generated; the old token no longer works",
   "在设置中开启后，Claude Code、Codex、Gemini CLI 等 AI agent 可调用识别、整理、总结和翻译，并读取结果。": " lets AI agents such as Claude Code, Codex and Gemini CLI run recognition, organizing, summaries and translation and read the results, once turned on in Settings.",
   "同语种翻译": "Same-language translation",
+  "EPUB 缺图": "Missing EPUB images",
+  "书中个别图片链接失效时不再整本转换失败；正文照常保存，任务详情列出缺失的图片。": " no longer fail the whole conversion when an image link in the book is broken; the text is saved and the task details list the missing images.",
   "原文已是目标语言时不再翻译，也不生成译文附件。": " is skipped when the document is already in the target language; no translation attachment is created."
 };

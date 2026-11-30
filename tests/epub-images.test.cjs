@@ -9,7 +9,7 @@ function setup({markdown='![Publisher](../IMAGES/logo_editeur.png)',mode='rest'}
  vm.createContext(context);for(const name of ['prompts.js','docflow.js','markitdown.js','workflow.js'])vm.runInContext(fs.readFileSync(name,'utf8'),context);
  const m=context.DocFlow;m.pathToNSIFile=name=>({path:name});context.OCRFlowMarkItDown.connect=async()=>({mode,endpoint:'http://mock.invalid',signal:controller.signal});context.OCRFlowMarkItDown.convert=async()=>markdown;
  const attachment={attachmentFilename:'book.epub',getFilePath:async()=>'/storage/BOOK/book.epub'};
- return {m,context,entries,reads,controller,closed:()=>closed,removed:()=>removed,parse:()=>m.parseWithMarkItDown(attachment,{markitdownBaseURL:'http://mock.invalid'},{signal:controller.signal})};
+ return {m,context,entries,reads,controller,zip,closed:()=>closed,removed:()=>removed,parse:()=>m.parseWithMarkItDown(attachment,{markitdownBaseURL:'http://mock.invalid'},{signal:controller.signal})};
 }
 test('whole-file EPUB conversion reads relative images from the ZIP instead of Zotero storage',async()=>{
  for(const mode of ['rest','mcp']){
@@ -21,8 +21,35 @@ test('EPUB Markdown and HTML reuse the same archive image and preserve inline an
  const data='data:image/png;base64,iVBORw==',s=setup({markdown:'![A](../IMAGES/logo_editeur.png)\n<img src="../IMAGES/logo_editeur.png" alt="Publisher"/>\n![inline]('+data+')\n![remote](https://example.com/logo.png)'}),result=await s.parse();
  assert.equal(result.embeddedImages.length,2);const archived=result.embeddedImages.find(image=>image.entryName==='OEBPS/IMAGES/logo_editeur.png');assert.equal(result.markdownText.split(archived.marker).length-1,2);assert(result.embeddedImages.some(image=>image.entryName.startsWith('data:')));assert(result.markdownText.includes('https://example.com/logo.png'));
 });
-test('missing EPUB image reports an archive error and closes resources without reading the surrounding filesystem',async()=>{
- const s=setup({markdown:'![Missing](../IMAGES/missing.png)'});await assert.rejects(s.parse(),/EPUB.*图片.*missing\.png/);assert.equal(s.closed(),1);assert(!s.reads.some(p=>p.startsWith('/storage/IMAGES/')));
+test('missing EPUB images become text, keep the body and valid images, and are reported once',async()=>{
+ for(const mode of ['rest','mcp']){
+  const s=setup({mode,markdown:'Body text\n![Logo](../IMAGES/logo_editeur.png)\n![Missing](../IMAGES/missing.png)\n![](../IMAGES/missing.png)\n<img src="../IMAGES/missing.png" alt="Cover &amp; art"/>'}),result=await s.parse();
+  assert(result.markdownText.startsWith('Body text\n![Logo](docflow-image://img-1)'));assert.equal(result.embeddedImages.length,1);
+  assert(result.markdownText.includes('[图片缺失：Missing]'));assert(result.markdownText.includes('\n[图片缺失]\n'));assert(result.markdownText.includes('[图片缺失：Cover &amp; art]'));
+  assert(!result.markdownText.includes('missing.png'));
+  assert.equal(result.warning,'已保存正文，EPUB 中有 1 张图片未找到（../IMAGES/missing.png）');assert(!('missingImages' in result));
+  assert.equal(s.closed(),1);assert(!s.reads.some(p=>p.startsWith('/storage/IMAGES/')));
+ }
+});
+test('EPUB conversion in parts replaces missing chapter images before MarkItDown and reports the original reference',async()=>{
+ const s=setup({mode:'mcp'}),encode=text=>new TextEncoder().encode(text),sent=[];
+ s.entries.set('META-INF/container.xml',encode('<container/>'));s.entries.set('OEBPS/content.opf',encode('<package/>'));
+ s.entries.set('OEBPS/Text/c1.xhtml',encode('<img src="../IMAGES/logo_editeur.png" alt="Logo"/><img src="../Images/0.jpeg" alt=""/><img src="../Images/0.jpeg" alt="Cover"/>'));
+ s.context.Zotero.getMainWindow().DOMParser=class{parseFromString(text){
+  if(text==='<container/>')return {getElementsByTagNameNS:()=>[{getAttribute:()=>'OEBPS/content.opf'}]};
+  if(text==='<package/>')return {getElementsByTagNameNS:(_ns,tag)=>tag==='item'?[{getAttribute:name=>({id:'c1',href:'Text/c1.xhtml'})[name]}]:tag==='itemref'?[{getAttribute:()=>'c1'}]:[]};
+  const images=[...text.matchAll(/<img src="([^"]*)" alt="([^"]*)"\/>/g)].map(([,src,alt])=>({src,alt,getAttribute(name){return this[name]},setAttribute(name,value){this[name]=value}}));
+  return {querySelectorAll:()=>images,body:{get innerHTML(){return images.map(image=>`<img src="${image.src}" alt="${image.alt}"/>`).join('')+'<p>Body</p>'}}};
+ }};
+ s.m.splitMarkItDownHTML=html=>[html];
+ s.context.OCRFlowMarkItDown.convert=async(_connection,uri)=>{if(uri.startsWith('data:application/epub'))throw Object.assign(Error('too large'),{status:413});const html=Buffer.from(uri.split(',')[1],'base64').toString('utf8');sent.push(html);return html;};
+ const result=await s.parse();
+ assert.equal(sent.length,1);assert(sent[0].includes('<img src="docflow-image://img-1" alt="Logo"/>'));assert(sent[0].includes('[图片缺失]'));assert(sent[0].includes('[图片缺失：Cover]'));assert(!sent[0].includes('0.jpeg'));
+ assert.equal(result.embeddedImages.length,1);assert.equal(result.warning,'已保存正文，EPUB 中有 1 张图片未找到（../Images/0.jpeg）');assert(result.markdownText.includes('<p>Body</p>'));
+});
+test('other archives keep unresolved image references unchanged',async()=>{
+ const s=setup(),result=await s.m.inlineArchiveImagesInMarkdown({markdownText:'![x](missing.png)\n<img src="missing.png"/>',markdownEntryName:'',zipReader:s.zip,tempDir:'/tmp/t',entryMap:s.m.buildArchiveEntryMap(s.zip)});
+ assert.equal(result.markdownText,'![x](missing.png)\n<img src="missing.png"/>');assert(!('missingImages' in result));
 });
 
 test('exclamation marks next to EPUB footnote links remain punctuation and ordinary links',async()=>{

@@ -1366,7 +1366,7 @@ DocFlow = {
 		}
 	},
 
-	async inlineArchiveImagesInMarkdown({ markdownText, markdownEntryName, zipReader, tempDir, entryMap }) {
+	async inlineArchiveImagesInMarkdown({ markdownText, markdownEntryName, zipReader, tempDir, entryMap, missingImages }) {
 		let embeddedByEntry = new Map();
 		let embeddedImages = [];
 		let addEmbedded = (entryName, mimeType, bytes) => {
@@ -1406,7 +1406,7 @@ DocFlow = {
 					embeddedByEntry,
 					addEmbedded
 				});
-				if (!imageData) return match[0];
+				if (!imageData) return this.missingArchiveImage(missingImages, markdownEntryName, targetInfo.url, alt) ?? match[0];
 				let titlePart = targetInfo.title ? ` "${targetInfo.title}"` : "";
 				return `![${alt}](${imageData.marker}${titlePart})`;
 			}
@@ -1429,7 +1429,7 @@ DocFlow = {
 					embeddedByEntry,
 					addEmbedded
 				});
-					if (!imageData) return match[0];
+					if (!imageData) return this.missingArchiveImage(missingImages, markdownEntryName, src, (before + after).match(/\balt=(["'])(.*?)\1/i)?.[2]) ?? match[0];
 					return `<img${before}src=${quote}${imageData.marker}${quote}${after}>`;
 				}
 			);
@@ -1531,6 +1531,15 @@ DocFlow = {
 
 	isExternalResourceURL(resourceURL) {
 		return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(resourceURL);
+	},
+
+	// EPUB conversion replaces images missing from the book with text and records them once, so one broken link does not fail the book.
+	missingArchiveImage(missingImages, markdownEntryName, resourceURL, alt) {
+		let key = missingImages && this.resolveArchiveReference(markdownEntryName, resourceURL).toLowerCase();
+		if (!key) return null;
+		if (!missingImages.has(key)) missingImages.set(key, resourceURL);
+		alt = String(alt || "").trim();
+		return alt ? `[图片缺失：${alt}]` : "[图片缺失]";
 	},
 
 	async resolveArchiveImageReference({
@@ -2607,7 +2616,7 @@ DocFlow = {
 	},
 
 	async inlineStoredImagesInMarkdownAttachment({ markdownText, markdownPath, signal, onImage, archive }) {
-		let embeddedByPath = new Map()
+		let embeddedByPath = new Map(), missingImages = archive ? new Map() : null
 		let embeddedImages = []
 		let addEmbedded = (imagePath, mimeType, bytes) => {
 			let cacheKey = imagePath.startsWith("data:") ? imagePath : imagePath.toLowerCase()
@@ -2642,7 +2651,7 @@ DocFlow = {
 			if (archive && !this.isExternalResourceURL(resourceURL)) {
 				let image = await this.resolveArchiveImageReference({ ...archive, resourceURL, embeddedByEntry:embeddedByPath, addEmbedded });
 				signal?.throwIfAborted();
-				if (!image) throw new Error(`EPUB 图片未找到：${resourceURL}（已检查书内图片资源）`);
+				if (!image) return { missing: true };
 				return image;
 			}
 			let imagePath = this.resolveStoredAttachmentImagePath(markdownPath, resourceURL)
@@ -2676,6 +2685,7 @@ DocFlow = {
 				let alt = match[1] || ""
 				let targetInfo = this.parseMarkdownImageTarget(match[2] || "")
 				let imageData = await resolveImage(targetInfo.url)
+				if (imageData?.missing) return this.missingArchiveImage(missingImages, "", targetInfo.url, alt) ?? match[0]
 				if (!imageData) return match[0]
 				let titlePart = targetInfo.title ? ` "${targetInfo.title}"` : ""
 				return `![${alt}](${imageData.marker}${titlePart})`
@@ -2691,15 +2701,18 @@ DocFlow = {
 				let src = match[3] || ""
 				let after = match[4] || ""
 				let imageData = await resolveImage(src)
+				if (imageData?.missing) return this.missingArchiveImage(missingImages, "", src, (before + after).match(/\balt=(["'])(.*?)\1/i)?.[2]) ?? match[0]
 				if (!imageData) return match[0]
 				return `<img${before}src=${quote}${imageData.marker}${quote}${after}>`
 			}
 		)
 
-		return {
+		let result = {
 			markdownText: replacedText,
 			embeddedImages
 		}
+		if (missingImages) result.missingImages = [...missingImages.values()]
+		return result
 	},
 
 
