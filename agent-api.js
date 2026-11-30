@@ -5,6 +5,7 @@ Object.assign(DocFlow, {
 	AGENT_MODERN_PROTOCOL: "2026-07-28",
 	AGENT_PROTOCOLS: ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
 	AGENT_VERSION_KEY: "io.modelcontextprotocol/protocolVersion",
+	AGENT_CLIENT_KEY: "io.modelcontextprotocol/clientInfo",
 
 	registerAgentEndpoint() {
 		let owner = this, codes = Zotero.Server.responseCodes;
@@ -36,7 +37,7 @@ Object.assign(DocFlow, {
 			enabled = this.getPref(this.PREF_BRANCH + "agentEnabled", true);
 			token = this.getPref(this.PREF_BRANCH + "agentToken", true);
 		} catch (error) { return text(503, error.message); }
-		if (!enabled || !token) return text(403, "OCRFlow Agent 接入未启用。");
+		if (!enabled || !token) return text(403, "OCRFlow MCP 服务未启用。");
 		if (headers.authorization !== `Bearer ${token}`) return text(401, "访问令牌无效。");
 		if (method !== "POST") return [405, { "Content-Type": "text/plain; charset=utf-8", Allow: "POST" }, "仅支持 POST。"];
 		if (!data || typeof data !== "object") return text(400, "请求内容必须是 JSON-RPC 消息。");
@@ -53,6 +54,7 @@ Object.assign(DocFlow, {
 		if (message?.id === undefined || message.id === null || typeof message.method !== "string") return null;
 		let reply = result => ({ jsonrpc: "2.0", id: message.id, result });
 		if (message.method === "initialize") {
+			this.recordAgentClient(message.params?.clientInfo);
 			let requested = message.params?.protocolVersion;
 			return reply({ protocolVersion: this.AGENT_PROTOCOLS.includes(requested) ? requested : this.AGENT_PROTOCOLS[0],
 				capabilities: { tools: {} }, serverInfo: this.agentServerInfo() });
@@ -61,6 +63,22 @@ Object.assign(DocFlow, {
 		if (message.method === "tools/list") return reply({ tools: this.agentTools() });
 		if (message.method === "tools/call") return reply(await this.callAgentTool(message.params?.name, message.params?.arguments || {}));
 		return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } };
+	},
+
+	// Clients that connected with a valid token, by the name they report; kept on this computer only, outside the encrypted config.
+	agentClients() {
+		try { let clients = JSON.parse(this.getPref(this.PREF_BRANCH + "agentClients", true) || "[]"); return Array.isArray(clients) ? clients : []; }
+		catch (_error) { return []; }
+	},
+
+	recordAgentClient(info) {
+		let clip = value => typeof value === "string" ? value.trim().slice(0, 100) : "";
+		let name = clip(info?.name), now = new Date().toISOString(), clients = this.agentClients();
+		let client = clients.find(row => row.name === name);
+		if (!client) clients.push(client = { name, firstSeen: now });
+		Object.assign(client, { version: clip(info?.version), lastSeen: now });
+		clients.sort((a, b) => String(b.lastSeen).localeCompare(String(a.lastSeen)));
+		this.setPref(this.PREF_BRANCH + "agentClients", JSON.stringify(clients.slice(0, 50)), true);
 	},
 
 	agentServerInfo() {
@@ -76,6 +94,7 @@ Object.assign(DocFlow, {
 		if (version !== this.AGENT_MODERN_PROTOCOL) return error(400, -32022, "Unsupported protocol version",
 			{ supported: [this.AGENT_MODERN_PROTOCOL, ...this.AGENT_PROTOCOLS], requested: version });
 		if (headers["mcp-protocol-version"] && headers["mcp-protocol-version"] !== version) return error(400, -32020, "Header mismatch");
+		this.recordAgentClient(message.params._meta[this.AGENT_CLIENT_KEY]);
 		if (message.id === undefined || message.id === null) return [202, null];
 		let result = body => [200, { jsonrpc: "2.0", id: message.id,
 			result: { resultType: "complete", ...body, _meta: { "io.modelcontextprotocol/serverInfo": this.agentServerInfo() } } }];

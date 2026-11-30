@@ -27,7 +27,7 @@
 
 ## 界面预览
 
-**设置页**：按识别服务、AI 服务商、流程配置、勘校配置、输出保存、任务队列、Agent 接入和同步功能分类管理。
+**设置页**：按识别服务、AI 服务商、流程配置、勘校配置、输出保存、任务队列、MCP 服务和同步功能分类管理。
 
 ![OCRFlow 1.5.0 设置页：识别服务配置](docs/screenshots/settings.png)
 
@@ -61,11 +61,11 @@
 
 旧 DocFlow / OCRFlow 可覆盖安装。仍使用其他自动识别插件时，请检查其自动处理设置，避免同一文档重复提交。Zotero 通过最新 Release 的 `updates.json` 检查更新；使用旧占位更新地址的版本需先手动覆盖安装一次。
 
-## AI agent 接入
+## MCP 服务
 
-在 **设置 → OCRFlow → Agent 接入** 中开启后，Claude Code、Codex、Gemini CLI 以及 Cherry Studio、Cline、Cursor 等支持 MCP 的客户端（可搭配 DeepSeek、通义千问等模型）可以通过本机 MCP 接口操作 OCRFlow：执行一键整理、识别、补全、总结、翻译和大纲，查看和终止任务，读取识别全文、译文和总结。
+在 **设置 → OCRFlow → MCP 服务** 中开启后，Claude Code、Codex、Gemini CLI 以及 Cherry Studio、Cline、Cursor 等支持 MCP 的客户端（可搭配 DeepSeek、通义千问等模型）可以通过本机 MCP 接口操作 OCRFlow：执行一键整理、识别、补全、总结、翻译和大纲，查看和终止任务，读取识别全文、译文和总结。
 
-接口只接受本机连接，默认关闭，需要访问令牌。设置页可按客户端复制接入配置。用法、工具说明和常见问题见[使用手册](README.zh-CN.md#4-agent-接入)。
+服务只接受本机连接，默认关闭，需要访问令牌。设置页可按客户端复制接入配置，并列出连接过的客户端。用法、工具说明和常见问题见[使用手册](README.zh-CN.md#4-mcp-服务)。
 
 ## 服务端页进度部署
 
@@ -77,7 +77,7 @@ Marker 的任务接口与 MinerU 4.0.10 的页进度补丁，已整理到一份�
 
 ## 文档与发布
 
-- [使用手册](README.zh-CN.md)：配置、日常操作、双引擎校勘、翻译、Agent 接入和排错。
+- [使用手册](README.zh-CN.md)：配置、日常操作、双引擎校勘、翻译、MCP 服务和排错。
 - [更新记录](CHANGELOG.md)：各版本新增功能与修复问题。
 - [开发指南](docs/DEVELOPMENT.md)：构建、测试与 Release 发布。
 - [验证范围](VALIDATION.md)：自动化与独立 Zotero 测试，及真实服务验证范围。

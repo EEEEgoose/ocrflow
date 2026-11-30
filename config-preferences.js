@@ -20,6 +20,14 @@ Object.assign(DocFlowPreferences,{
   const config=this.configStore(),unlocked=config?.state==='unlocked',token=unlocked&&config.get(config.prefix+'agentToken')||'';
   this.$('ocrflow-agent-enabled').checked=unlocked&&!!config.get(config.prefix+'agentEnabled');
   this.$('ocrflow-agent-url').value=this.agentURL();this.$('ocrflow-agent-token').value=token;this.$('ocrflow-agent-copy').disabled=!token;
+  this.renderAgentClients();
+ },
+ renderAgentClients(){
+  const clients=Zotero.getMainWindow()?.DocFlow?.agentClients?.()||[],time=value=>value?new Date(value).toLocaleString():'',make=tag=>document.createElementNS('http://www.w3.org/1999/xhtml',tag);
+  this.$('ocrflow-agent-client-rows').replaceChildren(...clients.map(client=>{
+   const row=make('tr');for(const text of [client.name||ocrflowText('未知客户端'),client.version||'',time(client.firstSeen),time(client.lastSeen)]){const cell=make('td');cell.textContent=text;row.append(cell);}return row;
+  }));
+  this.$('ocrflow-agent-clients').hidden=!clients.length;this.$('ocrflow-agent-clients-empty').hidden=!!clients.length;this.$('ocrflow-agent-clients-clear').disabled=!clients.length;
  },
  async saveAgent(enabled,newToken=false){
   const config=this.configStore();
@@ -30,7 +38,10 @@ Object.assign(DocFlowPreferences,{
   const enabled=this.$('ocrflow-agent-enabled'),run=async(work,done)=>{
    try{await work();this.$('ocrflow-agent-message').textContent=ocrflowText(done);}catch(error){this.$('ocrflow-agent-message').textContent=ocrflowText(error.message||String(error));}
   };
-  enabled.addEventListener('change',()=>run(()=>this.saveAgent(enabled.checked),enabled.checked?'已允许 AI agent 接入':'已关闭 AI agent 接入'));
+  enabled.addEventListener('change',()=>run(()=>this.saveAgent(enabled.checked),enabled.checked?'已启用 MCP 服务':'已关闭 MCP 服务'));
+  // Agents connect while the pane is open, so follow the stored list instead of reading it once.
+  const observer=Zotero.Prefs.registerObserver('extensions.docflow.agentClients',()=>this.renderAgentClients(),true);window.addEventListener('unload',()=>Zotero.Prefs.unregisterObserver(observer));
+  this.$('ocrflow-agent-clients-clear').addEventListener('click',()=>run(async()=>{const config=this.configStore();config.set(config.prefix+'agentClients','[]');this.renderAgentClients();},'已清空记录'));
   this.$('ocrflow-agent-regenerate').addEventListener('click',()=>run(()=>this.saveAgent(enabled.checked,true),'已生成新令牌，原令牌已失效'));
   this.$('ocrflow-agent-copy').addEventListener('click',()=>run(async()=>Components.classes["@mozilla.org/widget/clipboardhelper;1"].getService(Components.interfaces.nsIClipboardHelper)
    .copyString(this.agentConfig(this.$('ocrflow-agent-client').value)),'已复制接入配置'));

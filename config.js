@@ -1,7 +1,7 @@
 // Encrypted configuration owned by the main plugin scope, never by a preferences window.
 var OCRFlowConfig = {
  prefix:'extensions.docflow.', state:'setup', values:null, password:null, dirty:false, serial:Promise.resolve(), syncStatus:'尚未启用配置同步',
- isRuntime(key){return ['lastLocalJobID','deviceID','deviceName','backupLimit','noticeClosedVersion','noticeMutedMajor','noticeBaseline'].includes(key.slice(this.prefix.length));},
+ isRuntime(key){return ['lastLocalJobID','deviceID','deviceName','backupLimit','noticeClosedVersion','noticeMutedMajor','noticeBaseline','agentClients'].includes(key.slice(this.prefix.length));},
  async init(owner){
   this.owner=owner;this.path=PathUtils.join(Zotero.DataDirectory.dir,'ocrflow-config.enc');
   this.crypto=Zotero.getMainWindow()?.crypto||Services.appShell.hiddenDOMWindow.crypto;

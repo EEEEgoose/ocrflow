@@ -58,11 +58,11 @@ Wait for active tasks to finish before updating the plugin so that the current s
 
 You can install over an earlier DocFlow / OCRFlow version. If you also use other automatic recognition plugins, check their settings to avoid submitting the same document twice. Zotero checks `updates.json` in the latest release for updates. Versions with the old placeholder update URL require one manual installation first.
 
-## AI agent access
+## MCP server
 
-Turn it on under **Settings → OCRFlow → Agent access** (Agent 接入). MCP clients such as Claude Code, Codex, Gemini CLI, Cherry Studio, Cline and Cursor (including with models such as DeepSeek or Qwen) can then use OCRFlow through a local MCP endpoint. They can organize, recognize, complete, summarize, translate and outline items, check and cancel tasks, and read recognized text, translations and summaries.
+Turn it on under **Settings → OCRFlow → MCP server** (MCP 服务). MCP clients such as Claude Code, Codex, Gemini CLI, Cherry Studio, Cline and Cursor (including with models such as DeepSeek or Qwen) can then use OCRFlow through a local MCP endpoint. They can organize, recognize, complete, summarize, translate and outline items, check and cancel tasks, and read recognized text, translations and summaries.
 
-The endpoint accepts local connections only, is off by default and requires an access token. The settings page copies the setup for each client type. For setup steps, the tool list and troubleshooting, see the [user guide (Chinese)](README.zh-CN.md#4-agent-接入).
+The server accepts local connections only, is off by default and requires an access token. The settings page copies the setup for each client type and lists the clients that have connected. For setup steps, the tool list and troubleshooting, see the [user guide (Chinese)](README.zh-CN.md#4-mcp-服务).
 
 ## Server-side page progress
 
@@ -76,7 +76,7 @@ The guide covers prerequisites, files, deployment commands, plugin settings, pro
 
 The following detailed documents are currently in Chinese:
 
-- [User guide](README.zh-CN.md): configuration, everyday workflows, dual-engine proofreading, translation, agent access, and troubleshooting.
+- [User guide](README.zh-CN.md): configuration, everyday workflows, dual-engine proofreading, translation, the MCP server, and troubleshooting.
 - [Changelog](CHANGELOG.md): features and fixes by version.
 - [Development guide](docs/DEVELOPMENT.md): builds, tests, and release publishing.
 - [Validation scope](VALIDATION.md): automated tests, isolated Zotero checks, and live service verification.

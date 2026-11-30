@@ -6,7 +6,7 @@ const vm=require('node:vm');
 function setup({enabled=true,token='secret-token',locked=false}={}) {
   const prefs=new Map(Object.entries({apiMode:'cloud',parserService:'mineru','cloud.apiBaseURL':'https://cloud.example/v4','cloud.apiToken':'cloud-token',agentEnabled:enabled,agentToken:token}).map(([key,value])=>['extensions.docflow.'+key,value]));
   const items=new Map(),endpoints={},codes={200:'OK'};
-  const context={setTimeout,clearTimeout,Zotero:{Prefs:{get:key=>{if(locked)throw new Error('OCRFlow 配置已锁定，请在“同步功能”中解锁。');return prefs.get(key);}},debug:()=>{},logError:()=>{},getMainWindows:()=>[],
+  const context={setTimeout,clearTimeout,Zotero:{Prefs:{get:key=>{if(locked)throw new Error('OCRFlow 配置已锁定，请在“同步功能”中解锁。');return prefs.get(key);},set:(key,value)=>prefs.set(key,value)},debug:()=>{},logError:()=>{},getMainWindows:()=>[],
     Server:{Endpoints:endpoints,responseCodes:codes},Libraries:{userLibraryID:1},
     Items:{get:id=>items.get(id),getByLibraryAndKey:(library,key)=>[...items.values()].find(item=>item.libraryID===library&&item.key===key)}}};
   vm.createContext(context);for(const file of ['prompts.js','docflow.js','workflow.js','title-translation.js','agent-api.js'])vm.runInContext(fs.readFileSync(file,'utf8'),context);
@@ -121,6 +121,26 @@ test('stateless 2026-07-28 clients discover the server and call tools without a 
   assert.equal(JSON.parse((await modern({id:6,method:'server/discover'}))[2]).error.code,-32602);
   const missing=await modern({id:7,method:'resources/list',params:{_meta:meta}});assert.equal(missing[0],404);assert.equal(JSON.parse(missing[2]).error.code,-32601);
   assert.equal(await modern({method:'notifications/whatever',params:{_meta:meta}}),202);
+});
+
+test('authenticated clients are listed once by name with their latest version and connection times',async()=>{
+  const s=setup(),init=(clientInfo,auth)=>s.send({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo}},auth&&{auth});
+  const modern=(meta,version='2026-07-28')=>s.send({jsonrpc:'2.0',id:2,method:'tools/list',params:{_meta:{'io.modelcontextprotocol/protocolVersion':version,...meta}}});
+  await init({name:'intruder',version:'1'},'Bearer wrong');await modern({'io.modelcontextprotocol/clientInfo':{name:'old',version:'1'}},'1900-01-01');
+  assert.deepEqual(Array.from(s.plugin.agentClients()),[]);
+  await init({name:'claude-code',version:'2.1'});const first=s.plugin.agentClients()[0];
+  await modern({'io.modelcontextprotocol/clientInfo':{name:'codex',version:'0.9'}});
+  await new Promise(resolve=>setTimeout(resolve,5));
+  await init({name:' claude-code ',version:'2.2'});await init(undefined);await init({name:'x'.repeat(300),version:{bad:true}});
+  await s.call('ocrflow_tasks',{});
+  const clients=s.plugin.agentClients(),byName=name=>clients.find(client=>client.name===name);
+  assert.equal(clients.length,4);assert.equal(byName('x'.repeat(100)).version,'');
+  assert.equal(byName('claude-code').version,'2.2');assert.equal(byName('claude-code').firstSeen,first.firstSeen);assert.ok(byName('claude-code').lastSeen>first.lastSeen);
+  assert.equal(byName('codex').version,'0.9');assert.equal(byName('').version,'');
+  assert.ok(Array.from(clients,client=>client.lastSeen).every((time,index,times)=>!index||times[index-1]>=time));
+  s.prefs.set('extensions.docflow.agentClients','not json');assert.deepEqual(Array.from(s.plugin.agentClients()),[]);
+  const config={};vm.runInContext(fs.readFileSync('config.js','utf8'),vm.createContext(config));
+  assert.ok(config.OCRFlowConfig.isRuntime('extensions.docflow.agentClients'),'the client list stays on this computer and out of the encrypted config');
 });
 
 test('settings copy a working setup for each kind of agent client',()=>{
