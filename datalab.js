@@ -57,7 +57,7 @@ OCRFlowDatalab.install=function(owner){Object.assign(owner,{
    if(typeof job.markdown!=='string'||!job.markdown.trim())throw Error('Datalab 未返回完整 Markdown');
    const result={markdownText:job.markdown.replace(/^\{(\d+)\}-{48}[ \t]*$/gm,(_m,n)=>`<!-- 第 ${Number(n)+1} 页 -->`),rawMarkdownText:job.markdown,rawFiles:[{name:'response.json',text:JSON.stringify(job)},{name:'initial.json',text:JSON.stringify(initial)},{name:'completed.json',text:JSON.stringify(completed)}],embeddedImages:[],recognition:{source:'marker',api:'datalab'}};
    for(const [name,value]of Object.entries(job.images||{})){
-    const binary=atob(String(value).replace(/^data:[^,]+;base64,/,''));result.embeddedImages.push({marker:`docflow-image://img-${result.embeddedImages.length+1}`,entryName:name,fileName:this.fileNameFromPath(name),mimeType:this.guessMimeType(name),bytes:Uint8Array.from(binary,ch=>ch.charCodeAt(0))});
+    result.embeddedImages.push({marker:`docflow-image://img-${result.embeddedImages.length+1}`,entryName:name,fileName:this.fileNameFromPath(name),mimeType:this.guessMimeType(name),bytes:this.base64ToBytes(String(value).replace(/^data:[^,]+;base64,/,''))});
    }
    this.normalizeResultImages(result);result.document=OCRFlowDocument.fromMarkdown(result.markdownText,'datalab',text=>this.splitTranslationBlocks(text));
    if(job.json)result.document.layout=OCRFlowLayout.marker(job.json,this);

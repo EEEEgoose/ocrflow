@@ -209,9 +209,16 @@ var OCRFlowTaskRecovery = {
 		}
 	},
 
+	taskStates() { return this.owner.parseQueue.map(task => task.id + task.state).join(); },
+
+	// Progress on large records is autosaved less often (about 200 KB/s, at most once a minute).
+	// Changed task states are still saved within 5 seconds, and checkpoints at once.
 	schedule() {
-		if (!this.loaded || this.stopping || this.timer || this.owner.config.state !== "unlocked") return;
-		this.timer = setTimeout(() => { this.timer = null; this.flush().catch(() => {}); }, 5000);
+		if (!this.loaded || this.stopping || this.owner.config.state !== "unlocked") return;
+		let delay = this.taskStates() === this.savedStates ? Math.min(60000, Math.max(5000, (this.writtenLength || 0) / 200)) : 5000;
+		if (this.timer && delay >= this.timerDelay) return;
+		clearTimeout(this.timer); this.timerDelay = delay;
+		this.timer = setTimeout(() => { this.timer = null; this.flush().catch(() => {}); }, delay);
 	},
 
 	fail(error, reading = false) {
@@ -231,11 +238,14 @@ var OCRFlowTaskRecovery = {
 	flush() {
 		if (this.closed) return Promise.resolve();
 		clearTimeout(this.timer); this.timer = null;
+		// A save that has not started yet will include the current state: share it.
+		if (this.queued) return this.queued;
 		this.serial = this.serial.catch(() => {}).then(async () => {
+			this.queued = null;
 			if (!this.loaded || this.owner.config.state !== "unlocked") return;
-			let queue = this.owner.parseQueue;
+			let queue = this.owner.parseQueue, states = this.taskStates();
 			if (!queue.length && !this.stored.size && !this.legacy && !await IOUtils.exists(this.indexPath)) return;
-			let slots, secrets = () => slots ||= this.secretSlots(), ids = new Set();
+			let slots, secrets = () => slots ||= this.secretSlots(), ids = new Set(), written = 0;
 			for (let task of queue) {
 				ids.add(task.id);
 				await this.preserveTaskFiles(task);
@@ -248,7 +258,7 @@ var OCRFlowTaskRecovery = {
 					if (!await IOUtils.exists(path)) await this.writeFile(path, resource.text ?? resource.bytes);
 				}
 				await this.writeFile(PathUtils.join(directory, "task.json"), text);
-				this.stored.set(task.id, text);
+				this.stored.set(task.id, text); written += text.length;
 				let files = PathUtils.join(directory, "files");
 				if (await IOUtils.exists(files)) {
 					let retained = new Set([...resources.keys()].map(name => PathUtils.join(directory, ...name.split("/"))));
@@ -260,6 +270,8 @@ var OCRFlowTaskRecovery = {
 				await IOUtils.remove(this.taskDirectory(id), {recursive:true, ignoreAbsent:true});
 				this.stored.delete(id); this.caches.delete(id);
 			}
+			if (written) this.writtenLength = written;
+			this.savedStates = states;
 			let index = JSON.stringify({format:"ocrflow-tasks", version:this.version, nextID:this.owner.parseQueueNextID, order:queue.map(task => task.id)});
 			if (index !== this.storedIndex) { await this.writeFile(this.indexPath, index); this.storedIndex = index; }
 			if (this.legacy) {
@@ -277,7 +289,7 @@ var OCRFlowTaskRecovery = {
 			this.error = this.damaged ? `${this.damaged} 个任务的恢复记录无法读取，已移至恢复目录的 damaged 文件夹。` : null;
 			if (previous !== this.error) this.owner.refreshParseQueueDialog();
 		});
-		return this.serial.catch(error => { this.fail(error); throw error; });
+		return this.queued = this.serial.catch(error => { this.fail(error); throw error; });
 	},
 
 	restore() {

@@ -138,7 +138,9 @@ Object.assign(DocFlow, {
 			document.layout=documents.flatMap(doc=>doc.layout||[]);
 			for (let doc of documents) {
 				document.pages.push(...doc.pages);
-				for (let block of doc.blocks) OCRFlowDocument.add(document,block.type,block.rawText,block.fragments[0]?.page,block.fragments[0]?.rect,{level:block.level});
+				let ids=new Map();
+				for (let block of doc.blocks) ids.set(block.id,OCRFlowDocument.add(document,block.type,block.rawText,block.fragments[0]?.page,block.fragments[0]?.rect,
+					{level:block.level,...(block.continues ? {continues:ids.get(block.continues)} : {})}).id);
 			}
 			OCRFlowDocument.prepare(document); markdownText=OCRFlowDocument.render(document);
 		}
@@ -302,7 +304,7 @@ Object.assign(DocFlow, {
 		await Promise.all([...groups].map(async([batchID,batch])=>{
 			let s=batch[0].settings,start=Date.now();
 			let key=s.apiBaseURL+"|"+batchID;this.cloudPollers ||= new Map();
-			if(this.cloudPollers.has(key)){let existing=this.cloudPollers.get(key);for(let row of batch){row.batchRows=existing;row.pollController=existing[0].pollController;}existing.push(...batch);return;}
+			if(this.cloudPollers.has(key)&&!this.cloudPollers.get(key)[0].pollController.signal.aborted){let existing=this.cloudPollers.get(key);for(let row of batch){row.batchRows=existing;row.pollController=existing[0].pollController;}existing.push(...batch);return;}
 			let controller=this.createAbortController();for(let row of batch){row.batchRows=batch;row.pollController=controller;}
 			this.cloudPollers.set(key,batch);
 			try {
@@ -320,7 +322,7 @@ Object.assign(DocFlow, {
 					if(batch.some(row=>!row.settled))await new Promise(resolve=>setTimeout(resolve,s.pollIntervalMS||5000));
 				}
 			}catch(error){batch.forEach(row=>row.finish(error));}
-			finally{this.cloudPollers.delete(key);}
+			finally{if(this.cloudPollers.get(key)===batch)this.cloudPollers.delete(key);}
 		}));
 	}
 });

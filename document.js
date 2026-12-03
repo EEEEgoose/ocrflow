@@ -328,11 +328,13 @@ Object.assign(DocFlow, {
 	normalizeResultImages(result) {
 		let images = result.embeddedImages || [];
 		let normalize = value => { try { return decodeURIComponent(value).replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, ""); } catch (_) { return value; } };
+		let names = null; // Normalized once per call, not once per reference.
 		let resolve = url => {
 			if (/^(?:docflow-image:\/\/|data:|https?:\/\/)/i.test(url)) return url;
 			let target = normalize(url), basename = target.split("/").at(-1);
-			let exact = images.filter(image => [image.entryName, image.fileName].filter(Boolean).some(name => normalize(name) === target));
-			let matches = exact.length ? exact : images.filter(image => [image.entryName, image.fileName].filter(Boolean).some(name => normalize(name).split("/").at(-1) === basename));
+			names ||= images.map(image => [image.entryName, image.fileName].filter(Boolean).map(name => { let path = normalize(name); return {path, basename:path.split("/").at(-1)}; }));
+			let exact = images.filter((_image, index) => names[index].some(name => name.path === target));
+			let matches = exact.length ? exact : images.filter((_image, index) => names[index].some(name => name.basename === basename));
 			return matches.length === 1 ? matches[0].marker : url;
 		};
 		let rewrite = text => String(text || "").replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (match, alt, target) => {

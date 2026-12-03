@@ -86,11 +86,11 @@ Object.assign(DocFlow, {
 		return item?.isAttachment?.() && !item.deleted && item.getTags().some(tag => ["#DocFlow-Translation", "#DocFlow-Translation-Partial"].includes(tag.tag));
 	},
 
-	findDocumentTranslation(source) {
+	findDocumentTranslation(source, extensions = ["html", "htm"]) {
 		let parent = this.parentForDocument(source);
 		if (!parent) return null;
 		return parent.getAttachments().map(id => Zotero.Items.get(id)).filter(item => this.isTranslationResult(item) &&
-			["html", "htm"].includes(this.documentExtension(item)) && item.getTags().some(tag => tag.tag === "#DocFlow-Translation") &&
+			extensions.includes(this.documentExtension(item)) && item.getTags().some(tag => tag.tag === "#DocFlow-Translation") &&
 			(item.relatedItems || []).includes(source.key)).sort((a,b) => String(a.dateAdded || "").localeCompare(String(b.dateAdded || "")) || a.id-b.id).at(-1) || null;
 	},
 
@@ -425,8 +425,8 @@ Object.assign(DocFlow, {
 
 	async enqueueDocumentTasks(kind, tasks, settings) {
 		for (let task of tasks) {
-			if (this.parseQueue.some(row => row.kind === kind && row.attachment.id === task.attachment.id && ["queued", "running", "stopping", "waiting_dependency"].includes(row.state) && JSON.stringify(row.settings) === JSON.stringify(kind === "parse" ? this.recognitionSettingsFor(task.attachment, settings) : settings) && (!task.explicitSource || row.source?.id === task.source?.id))) continue;
-			this.parseQueue.push({ ...task, kind, settings: { ...(kind === "parse" ? this.recognitionSettingsFor(task.attachment, settings) : settings) }, id: this.parseQueueNextID++, state: "queued",
+			if (this.parseQueue.some(row => row.kind === kind && row.attachment.id === task.attachment.id && ["queued", "running", "stopping", "waiting_dependency"].includes(row.state) && JSON.stringify(row.settings) === JSON.stringify(kind === "parse" ? this.queueRecognitionSettings(task.attachment, settings) : settings) && (!task.explicitSource || row.source?.id === task.source?.id))) continue;
+			this.parseQueue.push({ ...task, kind, settings: { ...(kind === "parse" ? this.queueRecognitionSettings(task.attachment, settings) : settings) }, id: this.parseQueueNextID++, state: "queued",
 				title: task.title || task.attachment.getField("title") || task.attachment.attachmentFilename,
 				detail: "等待处理", error: "", jobID: null, parsedResult: null });
 		}
@@ -672,6 +672,7 @@ Object.assign(DocFlow, {
 		let budget = this.getAIChunkBudget(settings), chunks = [];
 		for (let chunk of this.splitDocumentText(text, Math.min(limit, budget))) {
 			while (chunk.length) {
+				if (this.estimateAITokens(chunk) <= budget) { chunks.push(chunk); break; }
 				let low = 1, high = chunk.length;
 				while (low < high) {
 					let mid = Math.ceil((low + high) / 2);
@@ -832,7 +833,7 @@ Object.assign(DocFlow, {
 			let result = {rawMarkdownText:response.output, markdownText:response.output.replace(/^\{(\d+)\}-{48}[ \t]*$/gm, (_m, page) => `<!-- 第 ${Number(page) + 1} 页 -->`),
 				embeddedImages:[], rawFiles:[{name:"response.json",text:JSON.stringify(response)}], recognition:{source:"marker"}};
 			for (let [name, encoded] of Object.entries(response.images || {})) {
-				let binary = atob(encoded);result.embeddedImages.push({marker:`docflow-image://img-${result.embeddedImages.length + 1}`,entryName:name,fileName:this.fileNameFromPath(name),mimeType:this.guessMimeType(name),bytes:Uint8Array.from(binary,ch=>ch.charCodeAt(0))});
+				result.embeddedImages.push({marker:`docflow-image://img-${result.embeddedImages.length + 1}`,entryName:name,fileName:this.fileNameFromPath(name),mimeType:this.guessMimeType(name),bytes:this.base64ToBytes(encoded)});
 			}
 			this.normalizeResultImages(result);
 			result.document = OCRFlowDocument.fromMarkdown(result.markdownText,"marker",text=>this.splitTranslationBlocks(text));
@@ -852,6 +853,12 @@ Object.assign(DocFlow, {
 		if(service==="marker")return ext==="pdf";
 		if(service==="ai"||service?.startsWith("paddle-"))return ["pdf","png","jpg","jpeg"].includes(ext);
 		return service==="markitdown";
+	},
+
+	// Queueing must not stop at a file its service cannot read; the task reports that error when it runs.
+	queueRecognitionSettings(attachment, settings) {
+		try { return this.recognitionSettingsFor(attachment, settings); }
+		catch (_error) { return settings; }
 	},
 
 	recognitionSettingsFor(attachment, settings) {
@@ -882,19 +889,22 @@ Object.assign(DocFlow, {
 		if (settings.parserService === "marker") return this.parseWithMarker(attachment, settings, options);
 		if (settings.parserService === "mineru" && !["pdf","txt","md","markdown","csv"].includes(ext)) {
 			if (settings.apiMode !== "local-v1" && !settings.apiToken) throw Error("请先填写 MinerU 官方 API Token。");
-			let path = await attachment.getFilePath(), bytes = await IOUtils.read(path);
-			if(["html","htm"].includes(ext)) {
+			let readBytes = async path => {
+				let bytes = await IOUtils.read(path);
+				if(!["html","htm"].includes(ext)) return bytes;
 				let inline=await this.inlineStoredImagesInMarkdownAttachment({markdownText:new TextDecoder().decode(bytes),markdownPath:path,signal:options.signal});
 				let html=inline.markdownText;
 				for(let image of inline.embeddedImages)html=html.split(image.marker).join("data:"+image.mimeType+";base64,"+this.bytesToBase64(image.bytes));
-				bytes=new TextEncoder().encode(html);
-			}
-			return settings.apiMode === "local-v1" ? this.parseAttachmentWithLocalV1(bytes,this.fileNameFromPath(path),settings,options) :
-				this.parseAttachmentWithCloud(bytes,this.fileNameFromPath(path).replace(/\.htm$/i,".html"),attachment.id,{...settings,recognitionLanguage:this.cloudRecognitionLanguage(attachment,settings.cloudLanguage)},options);
+				return new TextEncoder().encode(html);
+			};
+			// The shared entry point picks the server protocol and resumes an existing job.
+			if (settings.apiMode === "local-v1") return this.parseWithMineru(attachment, settings, {...options, readBytes});
+			let path = await attachment.getFilePath();
+			return this.parseAttachmentWithCloud(await readBytes(path),this.fileNameFromPath(path).replace(/\.htm$/i,".html"),attachment.id,{...settings,recognitionLanguage:this.cloudRecognitionLanguage(attachment,settings.cloudLanguage)},options);
 		}
 		if (["txt", "md", "markdown", "csv"].includes(ext)) {
-			let bytes = await IOUtils.read(await attachment.getFilePath());
-			return { markdownText: new TextDecoder("utf-8").decode(bytes), embeddedImages: [] };
+			let path = await attachment.getFilePath(), bytes = await IOUtils.read(path);
+			return this.inlineAvailableImages({ markdownText: new TextDecoder("utf-8").decode(bytes), markdownPath: path, signal: options.signal });
 		}
 		if ((!image && ext !== "pdf") || settings.parserService === "markitdown") {
 			return this.parseWithMarkItDown(attachment, settings, options);
@@ -961,7 +971,7 @@ Object.assign(DocFlow, {
 			if (typeof result.markdown !== "string" || !result.markdown.trim()) throw new Error("MarkItDown 未返回正文；扫描件请在设置中选择 MinerU 或 AI 视觉 OCR 后重试。");
 			return await (this.documentExtension(attachment) === "epub"
 				? this.inlineEPUBImagesInMarkdown(result.markdown, path, controller.signal)
-				: this.inlineStoredImagesInMarkdownAttachment({ markdownText: result.markdown, markdownPath: path, signal: controller.signal }));
+				: this.inlineAvailableImages({ markdownText: result.markdown, markdownPath: path, signal: controller.signal }));
 		} finally {
 			clearTimeout(timer);
 			options.signal?.removeEventListener("abort", abort);

@@ -18,7 +18,7 @@ function setup({enabled=true,token='secret-token',locked=false}={}) {
   const Endpoint=endpoints['/ocrflow/mcp'];
   const send=(data,{method='POST',auth='Bearer '+token}={})=>new Endpoint().init({method,headers:auth?{authorization:auth}:{},data});
   const call=async(name,args)=>{const [status,,body]=await send({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}});assert.equal(status,200);const result=JSON.parse(body).result;return {isError:!!result.isError,text:result.content[0].text,data:result.isError?null:JSON.parse(result.content[0].text)};};
-  return {plugin,prefs,items,endpoints,codes,file,send,call,Endpoint};
+  return {context,plugin,prefs,items,endpoints,codes,file,send,call,Endpoint};
 }
 
 test('agent endpoint rejects requests until it is enabled with the matching token',async()=>{
@@ -84,13 +84,14 @@ test('cancel stops a queued task and reports its state',async()=>{
 });
 
 test('results are read from the recognised Markdown, translation and summary note',async()=>{
-  const s=setup(),files=new Map([['/r/scan.md','# Title\n'+'x'.repeat(30)],['/r/scan-zh.md','# 标题']]);
+  const s=setup(),files=new Map([['/r/scan.md','# Title\n'+'x'.repeat(30)],['/r/zh/scan-zh.html','<html><body>渲染结果</body><script type="application/json" id="mineru-source">'+JSON.stringify({markdown:'# 标题\n\n![图](data:image/png;base64,AAAA)'})+'</script></html>'],['/r/md/scan-zh.md','# 新译文']]);
+  s.context.IOUtils={readUTF8:async path=>files.get(path)};
   s.plugin.readSourceMarkdown=async item=>({filePath:item.path,markdown:files.get(item.path)});
   const parent={id:10,key:'PARENT',libraryID:1,deleted:false,relatedItems:[],isAttachment:()=>false,isRegularItem:()=>true,isNote:()=>false,getTags:()=>[],hasTag:()=>false,getAttachments:()=>[1,2,3],getNotes:()=>[4]};
   s.items.set(10,parent);
   const pdf=s.file(1,'scan.pdf',{parentID:10,parentItemID:10,parentItem:parent});
   const md=s.file(2,'scan.md',{parentID:10,parentItemID:10,parentItem:parent,path:'/r/scan.md'});md.tags=['#DocFlow-Parse'];md.relatedItems=['KEY1'];pdf.relatedItems=['KEY2'];
-  const zh=s.file(3,'scan-zh.html',{parentID:10,parentItemID:10,parentItem:parent,path:'/r/scan-zh.md',dateAdded:'2026-01-01'});zh.tags=['#DocFlow-Translation'];zh.relatedItems=['KEY2'];
+  const zh=s.file(3,'scan-zh.html',{parentID:10,parentItemID:10,parentItem:parent,getFilePath:async()=>'/r/zh/scan-zh.html',dateAdded:'2026-01-01'});zh.tags=['#DocFlow-Translation'];zh.relatedItems=['KEY2'];
   s.items.set(4,{id:4,key:'NOTE',deleted:false,relatedItems:['KEY1'],hasTag:tag=>tag==='#DocFlow-Summary',getNote:()=>'<p>总结</p>'});
   s.plugin.parentForDocument=item=>item.isRegularItem()?item:item.parentItem||null;
   s.plugin.isMarkdownResult=item=>item.tags?.includes('#DocFlow-Parse');
@@ -98,7 +99,9 @@ test('results are read from the recognised Markdown, translation and summary not
   assert.equal(whole.text.slice(0,7),'# Title');assert.equal(whole.resultItem,'KEY2');assert.equal(whole.attachment,'KEY1');assert.equal(whole.parent,'PARENT');
   const part=await s.call('ocrflow_get_result',{item:'KEY1',offset:2,limit:5});
   assert.equal(part.data.text,'Title');assert.equal(part.data.total,38);
-  const zhResult=(await s.call('ocrflow_get_result',{item:'KEY1',kind:'translation'})).data;assert.equal(zhResult.text,'# 标题');assert.equal(zhResult.resultItem,'KEY3');
+  const zhResult=(await s.call('ocrflow_get_result',{item:'KEY1',kind:'translation'})).data;assert.equal(zhResult.text.trim(),'# 标题');assert.equal(zhResult.resultItem,'KEY3');
+  const zhMD=s.file(5,'scan-zh.md',{parentID:10,parentItemID:10,parentItem:parent,path:'/r/md/scan-zh.md',getFilePath:async()=>'/r/md/scan-zh.md',dateAdded:'2026-01-02'});zhMD.tags=['#DocFlow-Translation'];zhMD.relatedItems=['KEY2'];parent.getAttachments=()=>[1,2,3,5];
+  const mdResult=(await s.call('ocrflow_get_result',{item:'KEY1',kind:'translation'})).data;assert.equal(mdResult.text,'# 新译文');assert.equal(mdResult.resultItem,'KEY5');
   assert.equal((await s.call('ocrflow_get_result',{item:'KEY1',kind:'summary'})).data.text,'<p>总结</p>');
   assert.match((await s.call('ocrflow_get_result',{item:'KEY1',kind:'pdf'})).text,/kind/);
 });

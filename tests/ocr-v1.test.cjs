@@ -948,3 +948,151 @@ test('single-paragraph fallback preserves JSON business IDs and rejects wrong pr
  }
  assert.equal(await run('Hello','{"id":"p1.0","text":"你好"}'),'你好');
 });
+
+test('a file its service cannot read fails alone and never blocks the rest of the queue',async()=>{
+ const {m}=setup(),file=(id,name)=>({id,attachmentFilename:name,getField:()=>name,getTags:()=>[],isPDFAttachment:()=>name.endsWith('.pdf')});
+ const files=new Map([file(1,'a.png'),file(2,'b.pdf'),file(3,'c.png')].map(item=>[item.id,item])),parsed=[];
+ m.openParseQueueDialog=()=>{};m.runOrganizeTask=task=>m.runParseTask(task);
+ m.parseAttachmentWithMineru=async attachment=>{parsed.push(attachment.id);throw Error('stop after dispatch');};
+ const settings={parserService:'marker',markerSettings:{apiType:'local',baseURL:'http://marker.invalid'},defaultServices:{}};
+ m.parseQueue=[{id:1,kind:'organize',attachment:files.get(1),settings:{...settings},state:'queued'}];m.parseQueueNextID=2;
+ await m.enqueueDocumentTasks('parse',[{attachment:files.get(3)},{attachment:files.get(2)}],settings);
+ assert.deepEqual(parsed,[2]);
+ assert.deepEqual(Array.from(m.parseQueue,task=>task.state),['failed','failed','failed']);
+ assert.match(m.parseQueue[0].error,/不支持此文件格式：png/);assert.match(m.parseQueue[1].error,/不支持此文件格式：png/);assert.equal(m.parseQueue[2].error,'stop after dispatch');
+});
+
+test('images a converter did not return become text while readable images and the body are kept',async()=>{
+ const {m,write,attachment,context}=setup(),save=result=>m.saveDocumentAttachment({libraryID:1,parentItem:null,title:'x',markdown:result.markdownText,images:result.embeddedImages,tag:'#DocFlow-Parse'});
+ write('/docs/notes.md','# 笔记\n\n![有图](images/a.png)\n\n![缺图](images/b.png)\n\n![](https://example.invalid/c.png)');write('/docs/images/a.png','png');
+ const notes=await m.parseAttachmentWithMineru({...attachment,attachmentFilename:'notes.md',getFilePath:async()=>'/docs/notes.md'},{parserService:'mineru',apiMode:'cloud',defaultServices:{}});
+ assert.equal(notes.embeddedImages.length,1);assert(notes.markdownText.includes('[图片缺失：缺图]'));assert.equal(notes.warning,'已保存正文，有 1 张图片无法读取');await save(notes);
+ write('/docs/report.docx','docx');
+ context.OCRFlowMarkItDown={connect:async()=>({mode:'mcp'}),convert:async()=>'正文\n\n![图一](data:image/png;base64...)\n\n![](Picture1.jpg)\n\n![完整](data:image/png;base64,AAAA)'};
+ const report=await m.parseWithMarkItDown({...attachment,attachmentFilename:'report.docx',getFilePath:async()=>'/docs/report.docx'},{markitdownBaseURL:'http://markitdown.invalid'},{});
+ assert.equal(report.embeddedImages.length,1);assert(report.markdownText.includes('[图片缺失：图一]\n\n[图片缺失]'));assert.equal(report.warning,'已保存正文，有 2 张图片无法读取');await save(report);
+});
+
+const load=(s,...names)=>{for(const name of names)vm.runInContext(fs.readFileSync(name,'utf8'),s.context,{filename:name});};
+const translateSettings={workKind:'translate',contextWindow:32768,translateLanguage:'English',summaryRequestParams:{},translateRequestParams:{}};
+
+test('a translated document does not block translating another document of the same parent',()=>{
+ const s=setup(),items=new Map(),file=(id,name,tags,relatedItems)=>items.set(id,{id,key:'K'+id,libraryID:1,parentItemID:10,attachmentFilename:name,getTags:()=>tags.map(tag=>({tag})),relatedItems,isAttachment:()=>true,isRegularItem:()=>false,getField:()=>name});
+ items.set(10,{id:10,isRegularItem:()=>true,getAttachments:()=>[1,2,3,4,5]});
+ file(1,'a.pdf',[],['K3']);file(2,'b.pdf',[],['K4']);file(3,'a.md',['#DocFlow-Parse'],['K1']);file(4,'b.md',['#DocFlow-Parse'],['K2']);file(5,'a-zh.md',['#DocFlow-Translation'],['K3']);
+ s.context.Zotero.Items={get:id=>items.get(id),getByLibraryAndKey:(_library,key)=>[...items.values()].find(item=>item.key===key)};
+ assert.deepEqual(Array.from(s.m.collectTranslateTasks([items.get(10)]),task=>task.source.id),[4]);
+ assert.equal(s.m.collectTranslateTasks([items.get(1)]).length,0);
+});
+
+test('local MinerU Office and HTML files use the server protocol and resume their existing task',async()=>{
+ const s=setup();s.write('/a.docx','x');s.write('/a.html','<p>网页</p>');
+ for(const name of ['a.docx','a.html']) {
+  const urls=[];let sent=null;
+  s.m.requestMineruJSON=async({url,method='GET'})=>{urls.push(method+' '+url);return /health/.test(url)?{features:{task_output_formats:['default']}}:{status:'running',files:[]};};
+  s.m.parseAttachmentWithLocalTasks=async(getBytes,fileName,_settings,context)=>{sent={fileName,jobID:context.jobID,text:new TextDecoder().decode(await getBytes())};return {markdownText:'ok'};};
+  const settings={parserService:'mineru',explicitService:true,apiMode:'local-v1',apiBaseURL:'http://local'};
+  await s.m.parseAttachmentWithMineru({...s.attachment,attachmentFilename:name,getFilePath:async()=>'/'+name},settings,{jobID:'OLD'});
+  assert.deepEqual(urls,['GET http://local/v1/health']);assert.deepEqual(sent,{fileName:name,jobID:'OLD',text:name==='a.docx'?'x':'<p>网页</p>'});
+ }
+});
+
+test('PaddleOCR submits again after an incomplete result and waits without limit when the limit is 0',async()=>{
+ const s=setup(),state={};s.write('/scan.png','x');let posts=0,polls=0,now=0;
+ s.context.Date={now:()=>now};s.m.delayParsePoll=async()=>{now+=10*3600000;};
+ s.m.paddleRequest=async(url,options)=>{
+  if(options.method==='POST')return {data:{jobId:'J'+(++posts)}};
+  if(/\/jobs\//.test(url))return {data:++polls<3?{state:'running'}:{state:'done',resultUrl:{jsonUrl:'http://result'}}};
+  return {text:async()=>''};
+ };
+ const settings={parserService:'paddle-cloud',localJobTimeoutMS:0,paddleSettings:{baseURL:'http://paddle',token:'t',model:'m'}};
+ for(const expected of [1,2]){await assert.rejects(s.m.parseWithPaddle(s.attachment,settings,{paddleState:state}),/页数不完整/);assert.equal(posts,expected);}
+});
+
+test('generating an outline again restarts a task that was waiting for recognition',()=>{
+ const s=setup();load(s,'outline.js');const outline=s.context.DocFlowOutline,attachment={id:1,getField:()=>'x'};outline.init(s.m);s.m.getLLMSettings=()=>({});
+ s.m.parseQueue=[{id:1,kind:'outline',attachment,state:'waiting',needsRecognition:true,requiredParseID:9,error:'需要识别'}];
+ const task=outline.enqueue(attachment,true);
+ assert.equal(task.state,'queued');assert.equal(task.requiredParseID,undefined);assert.equal(task.needsRecognition,undefined);assert.equal(s.m.parseQueue.length,1);
+});
+
+test('merging cloud pieces keeps explicit paragraph continuations',()=>{
+ const s=setup();load(s,'recognition.js');
+ const piece=start=>{const document=s.d.fromMineru({pdf_info:[{preproc_blocks:[block('text','First.')]},{preproc_blocks:[block('text','Continuation.')]}]},0,
+  {pdfData:[[{block_position:'0-0',index:0}],[{block_position:'1-0',index:0}]],mergeConnections:[{blocks:['0-0','1-0']}]});
+  return {start,end:start+2,index:start/2,result:{document,markdownText:s.d.render(document)}};};
+ const text=s.m.mergeCloudParts([piece(0),piece(2)],4).markdownText;
+ assert(text.includes('First.<!--ocrflow-page:2-->Continuation.'));assert(text.includes('First.<!--ocrflow-page:4-->Continuation.'));
+});
+
+test('a cloud task retried right after cancellation does not inherit the aborted poller',async()=>{
+ const s=setup();load(s,'recognition.js');const m=s.m,states=['running','running','done'];
+ m.requestMineruJSON=async({signal})=>{signal.throwIfAborted();return {code:0,data:{extract_result:[{data_id:'d1',state:states.shift()||'done',full_zip_url:'u'}]}};};
+ m.downloadParseResultZip=async()=>new Uint8Array();m.extractNoteContentFromMineruZip=async()=>({markdownText:'ok'});
+ const part={dataID:'d1',batchID:'B',uploaded:true,start:0,end:1,state:'running'},settings={apiBaseURL:'http://cloud',pollIntervalMS:60};
+ const queue=controller=>m.queueCloudPart(part,settings,{signal:controller.signal,cloudState:{}},()=>{});
+ const canceled=new AbortController(),first=assert.rejects(queue(canceled));await new Promise(resolve=>setTimeout(resolve,20));canceled.abort();await first;
+ assert.equal((await queue(new AbortController())).markdownText,'ok');
+ await new Promise(resolve=>setTimeout(resolve,70));assert.equal(m.cloudPollers.size,0);
+});
+
+test('rendered links keep query strings, titles and balanced parentheses',()=>{
+ const {m}=setup();
+ assert.equal(m.renderInlineMarkdown('[x](https://a.example/?a=1&b=2 "T")'),'<a href="https://a.example/?a=1&amp;b=2" title="T">x</a>');
+ assert.equal(m.renderInlineMarkdown('([x](https://a.example/A_(b)))'),'(<a href="https://a.example/A_(b)">x</a>)');
+ assert.equal(m.renderInlineMarkdown('[x](y"onclick=z)'),'<a href="y&quot;onclick=z">x</a>');
+ assert.equal(m.renderInlineMarkdown('![a&b](images/a.png?x=1&y=2)'),'<img src="images/a.png?x=1&amp;y=2" alt="a&amp;b" />');
+});
+
+test('images inside code survive translation and long paragraphs rejoin with their whitespace',()=>{
+ const {m}=setup();
+ for(const source of ['```html\n<img src="a.png">\n```','See `![a](b.png)` here']) {
+  const unit=m.translationUnits(source,translateSettings)[0];
+  assert.equal(m.joinTranslatedFragments({fragments:unit.fragments,translated:unit.fragments}).replace(/⟦K(\d+)⟧/g,(_match,index)=>unit.protectedParts[Number(index)]),source);
+ }
+ const join=(fragments,translated)=>m.joinTranslatedFragments({fragments,translated});
+ assert.equal(join(['一句。','二句。'],['One.','Two.']),'One. Two.');
+ assert.equal(join(['One. ','Two.'],['一句。','二句。']),'一句。二句。');
+ assert.equal(join(['| a |\n','| b |'],['| x |','| y |']),'| x |\n| y |');
+ assert.equal(join(['only '],['only ']),'only ');assert.equal(join([],[]),'');
+});
+
+test('saving a bilingual translation encodes only the images each paragraph uses',async()=>{
+ const {m,files}=setup();let encoded=0;const encode=m.bytesToBase64;m.bytesToBase64=function(bytes){encoded++;return encode.call(this,bytes);};
+ const images=Array.from({length:12},(_,index)=>({marker:'docflow-image://img-'+(index+1),fileName:index+'.png',mimeType:'image/png',bytes:Uint8Array.of(index+1)}));
+ const pairs=Array.from({length:50},(_,index)=>({id:'p'+index,source:'text',translated:index===11?'![](docflow-image://img-12)':'译文'}));
+ await m.saveDocumentAttachment({libraryID:1,parentItem:null,title:'x',markdown:'![](docflow-image://img-12)',images,format:'html',imageMode:'inline',tag:'#DocFlow-Translation',pairs});
+ assert.equal(encoded,2);assert([...files].some(([path,bytes])=>path.startsWith('/storage/')&&new TextDecoder().decode(bytes).includes('src="data:image/png;base64,DA=="')));
+ await assert.rejects(m.saveDocumentAttachment({libraryID:1,title:'x',markdown:'no image',images:[{fileName:'lost.png'}],tag:'#DocFlow-Parse'}),/图片数据缺失：lost\.png/);
+});
+
+test('Base64 helpers give the same result with and without the built-in conversion',()=>{
+ const s=setup(),bytes=Uint8Array.from({length:70000},(_value,index)=>index*7),plain={length:bytes.length,subarray:(start,end)=>bytes.subarray(start,end)};
+ const text=s.m.bytesToBase64(plain);assert.equal(s.m.bytesToBase64(bytes),text);assert.equal(text,Buffer.from(bytes).toString('base64'));
+ assert.deepEqual(Buffer.from(s.m.base64ToBytes(text)),Buffer.from(bytes));
+ s.context.Uint8Array=class extends Uint8Array {};s.context.Uint8Array.fromBase64=undefined;
+ assert.deepEqual(Buffer.from(s.m.base64ToBytes(text)),Buffer.from(bytes));
+});
+
+test('outline page texts leave memory after saving unless a reader shows the document',async()=>{
+ const s=setup();load(s,'outline.js');const outline=s.context.DocFlowOutline,attachment={id:1,libraryID:1,key:'A'};outline.renderReader=()=>{};
+ s.context.Zotero.DataDirectory={dir:'/data'};s.context.IOUtils.readUTF8=async path=>new TextDecoder().decode(s.files.get(path));
+ const data={pages:['第一页'],headings:[],outline:[{title:'章'}]};
+ await outline.save(attachment,data);assert.equal(outline.cache.size,0);
+ assert.equal((await outline.load(attachment)).outline[0].title,'章');
+ outline.readers.set({}, {reader:{_item:attachment}});await outline.save(attachment,data);assert.equal(outline.cache.size,1);
+});
+
+test('task records share waiting saves and save large progress less often but state changes promptly',async()=>{
+ const s=setup(),delays=[];s.context.setTimeout=(_run,delay)=>delays.push(delay);s.context.clearTimeout=()=>{};load(s,'task-recovery.js');
+ const recovery=s.context.OCRFlowTaskRecovery;let written=0;s.context.Zotero.DataDirectory={dir:'/data'};
+ s.context.IOUtils.getChildren=async()=>[];s.context.IOUtils.writeUTF8=async path=>{if(path.endsWith('task.json'))written++;};
+ const task={id:1,kind:'parse',state:'running',settings:{},detail:'a',parts:Array.from({length:90},()=>'x'.repeat(50000))};
+ Object.assign(s.m,{parseQueue:[task],config:{state:'unlocked'}});
+ Object.assign(recovery,{owner:s.m,directory:'/data/t',path:'/data/t/q',indexPath:'/data/t/i',tasksDirectory:'/data/t/tasks',stored:new Map(),caches:new Map(),loaded:true});
+ const first=recovery.flush();await new Promise(setImmediate);task.detail='b';
+ await Promise.all([first,...Array.from({length:5},()=>recovery.flush())]);assert(written<=2);
+ task.detail='c';recovery.schedule();assert(delays.at(-1)>20000&&delays.at(-1)<=60000);
+ recovery.schedule();assert.equal(delays.length,1);
+ task.state='canceled';recovery.schedule();assert.equal(delays.at(-1),5000);assert.equal(delays.length,2);
+});

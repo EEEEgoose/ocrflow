@@ -308,16 +308,11 @@ DocFlow = {
 	},
 	
 
-	parentHasAttachmentWithTag(parentItem, tagName) {
-		if (!parentItem) return false
-		let attachmentIDs = parentItem.getAttachments()
-		for (let attachmentID of attachmentIDs) {
-			let attachmentItem = Zotero.Items.get(attachmentID)
-			if (!attachmentItem) continue
-			let tags = attachmentItem.getTags()
-			if (tags.some((t) => t.tag === tagName)) return true
-		}
-		return false
+	// A parent may hold several documents: a translation counts only for the document its full text came from.
+	hasDocumentTranslation({ parentItem, attachment, source }) {
+		let keys = new Set([source?.key, ...(attachment?.relatedItems || [])]);
+		return parentItem.getAttachments().map(id => Zotero.Items.get(id)).some(item => item?.getTags().some(tag => tag.tag === "#DocFlow-Translation") &&
+			(!item.relatedItems?.length || item.relatedItems.some(key => keys.has(key))));
 	},
 
 	isMineruParseMarkdownAttachment(item) {
@@ -538,6 +533,7 @@ DocFlow = {
 		}
 		finally {
 			this.parseQueueRunning = false;
+			this.pdfLibrary = null; // Reloaded on demand.
 			this.refreshParseQueueDialog();
 		}
 	},
@@ -546,7 +542,7 @@ DocFlow = {
 		let s=task.settings||{};
 		if(task.kind==="title")return JSON.stringify(["title",s.service,s.service==="ai" ? s.aiSettings.apiBaseURL : s.service==="deepl" ? s.deeplPlan : s.deeplxEndpoint,s.aiSettings?.modelID,s.aiSettings?.model]);
 		let reader=s.collationEnabled ? s.readerA||s : s;
-		if (["parse", "organize"].includes(task.kind)) reader = this.recognitionSettingsFor(task.attachment, reader);
+		if (["parse", "organize"].includes(task.kind)) reader = this.queueRecognitionSettings(task.attachment, reader);
 		let ai=reader.parserService==="ai" ? reader.llmSettings||{} : s;
 		let paddle = reader.parserService?.startsWith("paddle-");
 		let paddleSettings = reader.paddleSettings || reader.paddleProfiles?.[reader.parserService === "paddle-local" ? "local" : "cloud"];
@@ -583,7 +579,7 @@ DocFlow = {
 			let active=this.parseQueue.filter(row=>row.active), document=this.parseQueueDocument(task), lane=this.parseQueueLane(task);
 			if(document!=null&&active.some(row=>this.parseQueueDocument(row)===document))continue;
 			let reader = task.settings.readerA || task.settings;
-			if (["parse","organize"].includes(task.kind)) reader=this.recognitionSettingsFor(task.attachment,reader);
+			if (["parse","organize"].includes(task.kind)) reader=this.queueRecognitionSettings(task.attachment,reader);
 			let cloud = ["parse","organize"].includes(task.kind) && reader.parserService === "mineru" && reader.apiMode !== "local-v1";
 			let marker = ["parse","organize"].includes(task.kind) && reader.parserService === "marker";
 			let mineru = ["parse","organize"].includes(task.kind) && reader.parserService === "mineru";
@@ -849,6 +845,7 @@ DocFlow = {
 			onStatus: options.onStatus
 		};
 		this.reportParseStatus(statusContext);
+		let readBytes = options.readBytes || (path => IOUtils.read(path));
 
 		try {
 			if (settings.apiMode === "local-v1") {
@@ -858,7 +855,7 @@ DocFlow = {
 					let getBytes = async () => {
 						let path = await attachment.getFilePath();
 						if (!path) throw new Error("附件文件不存在或尚未下载到本地");
-						return IOUtils.read(path);
+						return readBytes(path);
 					};
 					let fileName = attachment.attachmentFilename || this.fileNameFromPath(await attachment.getFilePath() || "document.pdf");
 					return await this.parseAttachmentWithLocalTasks(getBytes, fileName, settings, statusContext);
@@ -893,7 +890,7 @@ DocFlow = {
 				throw new Error("附件文件不存在或尚未下载到本地");
 			}
 			
-			let fileBytes = await IOUtils.read(filePath);
+			let fileBytes = await readBytes(filePath);
 			let fileName = this.fileNameFromPath(filePath);
 			if (settings.apiMode === "local-v1") {
 				return await this.parseAttachmentWithLocalV1(fileBytes, fileName, settings, statusContext);
@@ -1284,7 +1281,7 @@ DocFlow = {
 				if (document) markdownText = OCRFlowDocument.render(document);
 			}
 			let outlineData = { pages: [], headings: [] };
-			if (this.outline) {
+			if (this.outline && !document) {
 				let entries = Array.from(this.buildArchiveEntryMap(zipReader).values());
 				let entry = entries.find(name => name.endsWith("structured_content.json"))
 					|| entries.find(name => name.endsWith("content_list.json"))
@@ -1312,7 +1309,6 @@ DocFlow = {
 					entryMap
 				});
 			}
-			let rendered = await this.markdownToHTML(inlinedResult.markdownText);
 			if (document) this.normalizeResultImages({ document, markdownText:inlinedResult.markdownText, embeddedImages:inlinedResult.embeddedImages });
 			return {
 				sourceKind: "markdown",
@@ -1320,7 +1316,6 @@ DocFlow = {
 				rawMarkdownEntryName: markdownEntryName || "",
 				document, rawFiles,
 				markdownText: inlinedResult.markdownText,
-				contentHTML: rendered.html,
 				outlinePages: outlineData.pages,
 				outlineHeadings: outlineData.headings,
 				embeddedImageCount: inlinedResult.embeddedImages.length,
@@ -1376,15 +1371,13 @@ DocFlow = {
 			}
 			let id = `img-${embeddedImages.length + 1}`;
 			let marker = `docflow-image://${id}`;
-			let dataURI = `data:${mimeType};base64,${this.bytesToBase64(bytes)}`;
 			let imageData = {
 				id,
 				marker,
 				entryName,
 				fileName: this.fileNameFromPath(entryName),
 				mimeType,
-				bytes,
-				dataURI
+				bytes
 			};
 			embeddedImages.push(imageData);
 			embeddedByEntry.set(cacheKey, imageData);
@@ -1538,8 +1531,28 @@ DocFlow = {
 		let key = missingImages && this.resolveArchiveReference(markdownEntryName, resourceURL).toLowerCase();
 		if (!key) return null;
 		if (!missingImages.has(key)) missingImages.set(key, resourceURL);
+		return this.missingImageText(alt);
+	},
+
+	missingImageText(alt) {
 		alt = String(alt || "").trim();
 		return alt ? `[图片缺失：${alt}]` : "[图片缺失]";
+	},
+
+	// Converters such as MarkItDown may reference images without returning their data; keep the text and embed the images that can be read.
+	async inlineAvailableImages({ markdownText, markdownPath, signal }) {
+		let missing = 0;
+		let check = async (match, url, alt) => {
+			if (/^(?:https?:\/\/|data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=]+$)/i.test(url)) return match;
+			let path = this.resolveStoredAttachmentImagePath(markdownPath, url);
+			if (path && this.guessMimeType(path).startsWith("image/") && await IOUtils.exists(path)) return match;
+			missing++;
+			return this.missingImageText(alt);
+		};
+		let text = await this.replaceAsync(markdownText, /!\[([^\]]*)\]\(([^)]+)\)/g, match => check(match[0], this.parseMarkdownImageTarget(match[2]).url, match[1]));
+		text = await this.replaceAsync(text, /<img\b[^>]*?\bsrc=(["'])([^"']+)\1[^>]*>/gi, match => check(match[0], match[2], match[0].match(/\balt=(["'])(.*?)\1/i)?.[2]));
+		let result = await this.inlineStoredImagesInMarkdownAttachment({ markdownText: text, markdownPath, signal });
+		return missing ? { ...result, warning: `已保存正文，有 ${missing} 张图片无法读取` } : result;
 	},
 
 	async resolveArchiveImageReference({
@@ -1584,6 +1597,8 @@ DocFlow = {
 	},
 
 	bytesToBase64(bytes) {
+		// Built in since Firefox 133; avoids several intermediate copies of large files.
+		if (typeof bytes.toBase64 === "function") return bytes.toBase64();
 		let binary = "";
 		let chunkSize = 0x8000;
 		for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -1596,87 +1611,11 @@ DocFlow = {
 		return btoa(binary);
 	},
 
-	async markdownToHTML(markdownText) {
-		let markdown = String(markdownText || "");
-		let fallbackHTML = this.convertMarkdownToBasicHTML(markdown);
-		let convertedHTML = await this.convertMarkdownWithZoteroEngines(markdown);
-		if (convertedHTML && this.looksLikeHTML(convertedHTML)) {
-			if (!this.containsLikelyUnparsedMathOrTables(convertedHTML)) {
-				return {
-					html: convertedHTML,
-					usedMarkdownEngine: true
-				};
-			}
-			this.log("Markdown engine output still contains raw math/table markdown; using built-in parser fallback");
-			return {
-				html: fallbackHTML,
-				usedMarkdownEngine: false
-			};
-		}
-		return {
-			html: fallbackHTML,
-			usedMarkdownEngine: false
-		};
-	},
-
-	looksLikeHTML(value) {
-		return /<[^>]+>/.test(String(value || ""));
-	},
-
-	containsLikelyUnparsedMathOrTables(value) {
-		let text = String(value || "");
-		if (!text) return false;
-		// Better Notes-style math output no longer contains raw "$...$" text.
-		if (/\$\$[\s\S]*?\$\$/.test(text)) return true;
-		if (/(^|[^$])\$[^$\n]+\$([^$]|$)/.test(text)) return true;
-		// A markdown table often appears as multiple <p>|...|</p> lines when unparsed.
-		if (/<p>\s*\|[^<\n]+\|\s*<\/p>/i.test(text)) return true;
-		return false;
-	},
-
-	async convertMarkdownWithZoteroEngines(markdownText) {
-		let candidates = [
-			{ scope: Zotero?.EditorInstanceUtilities, fnName: "md2html" },
-			{ scope: Zotero?.EditorInstanceUtilities, fnName: "markdownToHTML" },
-			{ scope: Zotero?.EditorInstanceUtilities, fnName: "markdown2html" },
-			{ scope: Zotero?.Utilities?.Internal, fnName: "md2html" },
-			{ scope: Zotero?.Utilities, fnName: "markdownToHTML" }
-		];
-		for (let candidate of candidates) {
-			let fn = candidate?.scope?.[candidate.fnName];
-			if (typeof fn !== "function") continue;
-			try {
-				let result = fn.call(candidate.scope, markdownText);
-				if (result && typeof result.then === "function") {
-					result = await result;
-				}
-				let normalizedHTML = this.normalizeConvertedHTML(result);
-				if (normalizedHTML) {
-					return normalizedHTML;
-				}
-			}
-			catch (e) {
-				this.log(`Markdown converter ${candidate.fnName} failed: ${e}`);
-			}
-		}
-		return "";
-	},
-
-	normalizeConvertedHTML(value) {
-		if (!value) return "";
-		if (typeof value === "string") {
-			return value.trim();
-		}
-		if (typeof value?.html === "string") {
-			return value.html.trim();
-		}
-		if (typeof value?.content === "string") {
-			return value.content.trim();
-		}
-		if (typeof value?.result === "string") {
-			return value.result.trim();
-		}
-		return "";
+	base64ToBytes(text) {
+		if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(text);
+		let binary = atob(text), bytes = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+		return bytes;
 	},
 
 	convertMarkdownToBasicHTML(markdownText) {
@@ -2228,9 +2167,9 @@ DocFlow = {
 		let imageTokens = [];
 		escaped = escaped.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt, target) => {
 			let token = `@@I${imageTokens.length}@@`;
-			let targetInfo = this.parseMarkdownImageTarget(target);
+			let targetInfo = this.parseMarkdownImageTarget(this.unescapeHTML(target));
 			let src = this.escapeHTML(targetInfo.url || "");
-			let altText = this.escapeHTML(alt || "");
+			let altText = alt || "";
 			let titleAttr = targetInfo.title
 				? ` title="${this.escapeHTML(targetInfo.title)}"`
 				: "";
@@ -2238,8 +2177,9 @@ DocFlow = {
 			return token;
 		});
 
-		escaped = escaped.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, target) => {
-			let info = this.parseMarkdownImageTarget(target);
+		// Link targets may contain one level of balanced parentheses.
+		escaped = escaped.replace(/\[([^\]]+)\]\((?!\))([^()]*(?:\([^()]*\)[^()]*)*|[^)]+)\)/g, (_m, label, target) => {
+			let info = this.parseMarkdownImageTarget(this.unescapeHTML(target));
 			let href = this.escapeHTML(info.url || "");
 			let titleAttr = info.title
 				? ` title="${this.escapeHTML(info.title)}"`
@@ -2625,15 +2565,13 @@ DocFlow = {
 			}
 			let id = `img-${embeddedImages.length + 1}`
 			let marker = `docflow-image://${id}`
-			let dataURI = `data:${mimeType};base64,${this.bytesToBase64(bytes)}`
 			let imageData = {
 				id,
 				marker,
 				entryName: imagePath,
 				fileName: imagePath.startsWith("data:") ? `image-${embeddedImages.length + 1}.${this.guessImageExtension(mimeType)}` : this.fileNameFromPath(imagePath),
 				mimeType,
-				bytes,
-				dataURI
+				bytes
 			}
 			embeddedImages.push(imageData)
 			onImage?.(embeddedImages.length);
@@ -2645,8 +2583,7 @@ DocFlow = {
 			if (/^data:image\//i.test(resourceURL)) {
 				let match = resourceURL.match(/^data:(image\/[\w.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
 				if (!match) throw new Error("不支持的内嵌图片格式");
-				let binary = atob(match[2].replace(/\s/g, ""));
-				return addEmbedded(resourceURL, match[1], Uint8Array.from(binary, ch => ch.charCodeAt(0)));
+				return addEmbedded(resourceURL, match[1], this.base64ToBytes(match[2].replace(/\s/g, "")));
 			}
 			if (archive && !this.isExternalResourceURL(resourceURL)) {
 				let image = await this.resolveArchiveImageReference({ ...archive, resourceURL, embeddedByEntry:embeddedByPath, addEmbedded });
@@ -2826,6 +2763,10 @@ DocFlow = {
 			.replaceAll('"', "&quot;")
 			.replaceAll("'", "&#39;");
 	},
+
+	unescapeHTML(input) {
+		return input.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+	},
 	
 	async main() {
 		this.log(`Loaded v${this.version}`);
@@ -2929,7 +2870,7 @@ DocFlow = {
 				this.mathRenderer = scope.katex;
 			}
 			let displayMode = tag === "pre";
-			let tex = encoded.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+			let tex = this.unescapeHTML(encoded);
 			tex = displayMode ? tex.slice(2, -2) : tex.slice(1, -1);
 			tex = this.normalizeEquationNumbers(tex);
 			let rendered = this.mathRenderer.renderToString(tex, { output: "mathml", displayMode, throwOnError: false, trust: false, maxExpand: 1000, maxSize: 20, strict: "ignore" });
@@ -2940,21 +2881,20 @@ DocFlow = {
 	async saveDocumentAttachment({ libraryID, parentItem, title, markdown, images = [], format = "md", imageMode = "folder", tag, pairs = null, keepMarkdown = false, notice = "", layout = null }) {
 		if (format === "md") imageMode = "folder";
 		let fileMap = new Map();
+		let imagesByMarker = new Map();
+		for (let [index, image] of images.entries()) {
+			if (!image.bytes?.length) throw new Error("图片数据缺失：" + image.fileName);
+			if (!imagesByMarker.has(image.marker)) imagesByMarker.set(image.marker, { image, name: "image-" + (index + 1) + "." + this.guessImageExtension(image.mimeType, image.fileName) });
+		}
 		let replaceImages = (text, mode = imageMode) => {
-			let result = String(text || "");
-			for (let [index, image] of images.entries()) {
-				if (!image.bytes?.length) throw new Error("图片数据缺失：" + image.fileName);
-				let name = "image-" + (index + 1) + "." + this.guessImageExtension(image.mimeType, image.fileName);
-				let url = mode === "inline"
-					? "data:" + image.mimeType + ";base64," + this.bytesToBase64(image.bytes)
-					: "images/" + name;
-				let markerPattern = new RegExp(this.escapeRegExp(image.marker) + "(?![0-9])", "g");
-				if (markerPattern.test(result)) {
-					markerPattern.lastIndex = 0;
-					result = result.replace(markerPattern, () => url);
-					if (mode !== "inline") fileMap.set(name, image.bytes);
-				}
-			}
+			// One pass: inlined images make the text very large, so it must not be rescanned for each image.
+			let result = String(text || "").replace(/docflow-image:\/\/img-\d+/g, marker => {
+				let found = imagesByMarker.get(marker);
+				if (!found) return marker;
+				if (mode === "inline") return "data:" + found.image.mimeType + ";base64," + this.bytesToBase64(found.image.bytes);
+				fileMap.set(found.name, found.image.bytes);
+				return "images/" + found.name;
+			});
 			let validate = url => {
 				if (!/^(images\/image-\d+\.[a-z0-9]+|data:image\/|https?:\/\/)/i.test(url)) throw new Error("图片未能读取：" + url.slice(0, 120));
 				if (url.startsWith("images/") && !fileMap.has(url.slice(7))) throw new Error("图片数据缺失：" + url);
@@ -3133,7 +3073,7 @@ DocFlow = {
 	collectTranslateTasks(selectedItems, force = false) {
 		return this.collectDocumentTasks(selectedItems).filter(task => {
 			let parent = task.parentItem;
-			return (parent || this.hasPendingRecognition?.(task.attachment)) && (task.source || this.hasPendingRecognition?.(task.attachment)) && (force || !parent || !this.parentHasAttachmentWithTag(parent, "#DocFlow-Translation"));
+			return (parent || this.hasPendingRecognition?.(task.attachment)) && (task.source || this.hasPendingRecognition?.(task.attachment)) && (force || !parent || !this.hasDocumentTranslation(task));
 		}).map(task => ({...task,mineruSource:task.source}));
 	},
 

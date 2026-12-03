@@ -108,7 +108,8 @@ test('older translated HTML resolves its source from saved translation metadata 
  sourceA.relatedItems=[a.key];sourceB.relatedItems=[b.key];translated.getFilePath=async()=>'/legacy/result.html';
  sourceA.getFilePath=async()=>'/a/result.html';sourceB.getFilePath=async()=>'/b/result.html';
  s.context.PathUtils={parent:require('node:path').posix.dirname,join:require('node:path').posix.join};
- s.context.IOUtils={exists:async path=>path==='/legacy/_ocrflow/translation.json',readUTF8:async()=>JSON.stringify({sourceKey:sourceB.key})};
+ s.context.IOUtils={exists:async path=>path==='/legacy/_ocrflow/translation.json',read:async(_path,{maxBytes})=>new TextEncoder().encode(JSON.stringify({sourceKey:sourceB.key,pairs:'x'.repeat(1000)})).slice(0,maxBytes)};
+ s.context.TextDecoder=TextDecoder;
  s.sidebar.render=()=>{};s.sidebar.views.set(s.view.window,s.view);
  s.select([translated]);assert.equal(s.sidebar.documentContext(s.view).source,null);
  await s.sidebar.loadTranslationContext(s.view,translated);assert.equal(s.sidebar.documentContext(s.view).source,sourceB);

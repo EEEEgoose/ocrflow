@@ -195,9 +195,12 @@ Object.assign(DocFlow, {
 			if (!result) throw new Error("还没有总结。");
 			text = result.getNote();
 		} else {
-			result = kind === "translation" ? source && this.findDocumentTranslation(source) : source;
+			result = kind === "translation" ? source && this.findDocumentTranslation(source, ["md", "markdown", "html", "htm"]) : source;
 			if (!result) throw new Error(kind === "translation" ? "还没有译文。" : "还没有识别结果，请先执行 parse。");
-			text = (await this.readSourceMarkdown(result)).markdown;
+			let path = kind === "translation" ? await result.getFilePath() : "";
+			// Translated HTML has no companion Markdown; its text is embedded in the file together with the images.
+			text = /\.html?$/i.test(path) ? this.removeLocalImageReferences(this.decodeDocumentMarkdown(await IOUtils.readUTF8(path), path))
+				: (await this.readSourceMarkdown(result)).markdown;
 		}
 		return { resultItem: result.key, attachment: attachment.key, parent: parentItem?.key ?? null, kind, total: text.length, offset, text: text.slice(offset, offset + limit) };
 	}

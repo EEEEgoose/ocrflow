@@ -28,6 +28,8 @@ var DocFlowOutline = {
 		await IOUtils.makeDirectory(PathUtils.parent(this.path(attachment)), { createAncestors: true, ignoreExisting: true });
 		await IOUtils.writeUTF8(this.path(attachment), JSON.stringify(data));
 		this.refreshReaders(attachment);
+		// Page texts stay in memory only while a reader shows this document; load() reads them back from disk.
+		if (this.cache.get(this.key(attachment)) === data && ![...this.readers.values()].some(entry => entry.reader._item.id === attachment.id)) this.cache.delete(this.key(attachment));
 	},
 
 	blockText(block) {
@@ -122,7 +124,8 @@ var DocFlowOutline = {
 	enqueue(attachment, force = false) {
 		let task = this.owner.parseQueue.find(row => row.kind === "outline" && row.attachment.id === attachment.id && row.state !== "completed");
 		if (task) {
-			if (["failed", "canceled"].includes(task.state)) {
+			if (["failed", "canceled", "waiting"].includes(task.state)) {
+				delete task.needsRecognition; delete task.recoveryDecision; delete task.requiredParseID;
 				task.state = "queued"; task.error = ""; task.force = force; task.settings = this.owner.getLLMSettings("outline");
 			}
 			return task;
@@ -343,10 +346,11 @@ var DocFlowOutline = {
 		await reader._initPromise;
 		let window = reader._iframeWindow;
 		let document = window.document;
-		await this.load(reader._item);
+		let data = await this.load(reader._item);
 		if (this.readers.has(reader)) return;
 		let entry = { reader, window, document };
 		this.readers.set(reader, entry);
+		if (!this.cache.has(this.key(reader._item))) this.cache.set(this.key(reader._item), data);
 		let ensure = () => {
 			let host = document.getElementById("sidebarContent");
 			if (!host) return;
@@ -375,8 +379,10 @@ var DocFlowOutline = {
 		let host = document.getElementById("sidebarContent");
 		let button = document.getElementById("viewOutline");
 		let active = !!button && (button.classList.contains("active") || button.getAttribute("aria-selected") === "true");
-		if (panel) panel.style.display = active ? "flex" : "none";
-		if (host) host.setAttribute("data-mineru-outline-active", String(active));
+		// Runs on every reader change: write only real differences to avoid needless restyling.
+		let display = active ? "flex" : "none";
+		if (panel && panel.style.display !== display) panel.style.display = display;
+		if (host && host.getAttribute("data-mineru-outline-active") !== String(active)) host.setAttribute("data-mineru-outline-active", String(active));
 	},
 
 	renderReader(entry) {

@@ -151,6 +151,15 @@ var OCRFlowTaskSidebar = {
 		return this.plugin.parseQueue.filter(task => (task.kind === "title" && task.attachment.id === context.parent?.id) || [task.attachment.id, task.source?.id, task.mineruSource?.id, task.resultAttachment?.id].some(id => ids.has(id)));
 	},
 
+	// These files hold a whole book, but the needed value is written first; parse everything only if the start looks different.
+	async readJSONStart(path, pattern) {
+		return new TextDecoder().decode(await IOUtils.read(path, {maxBytes:300})).match(pattern);
+	},
+
+	async translationSourceKey(path) {
+		return (await this.readJSONStart(path, /^\{"sourceKey":"([^"\\]+)"/))?.[1] ?? JSON.parse(await IOUtils.readUTF8(path)).sourceKey;
+	},
+
 	async loadSourceActions(view, source) {
 		let state = {id:source.id, review:false, changes:false, rebuild:false, translation:null}; view.sourceActions = state;
 		try {
@@ -160,7 +169,10 @@ var OCRFlowTaskSidebar = {
 				[state.review, state.changes] = await Promise.all([IOUtils.exists(PathUtils.join(root, "collation.json")), IOUtils.exists(PathUtils.join(root, "changes.html"))]);
 				let raw = PathUtils.join(root, "raw", "engine-a"), document = PathUtils.join(root, "document.json");
 				if (await IOUtils.exists(raw) && await IOUtils.exists(document) && (await IOUtils.getChildren(raw)).some(file => /middle_json\.json$/i.test(file)))
-					state.rebuild = !JSON.parse(await IOUtils.readUTF8(document)).pages?.length;
+				{
+					let start = await this.readJSONStart(document, /^\{"engine":"[^"\\]*","pages":\[(\]?)/);
+					state.rebuild = start ? !!start[1] : !JSON.parse(await IOUtils.readUTF8(document)).pages?.length;
+				}
 			}
 			let parent=this.plugin.parentForDocument(source);
 			for (let id of parent?.getAttachments() || []) {
@@ -170,8 +182,7 @@ var OCRFlowTaskSidebar = {
 				if (!path) continue;
 				let file=PathUtils.join(PathUtils.parent(path),"_ocrflow","translation.json");
 				if (await IOUtils.exists(file)) {
-					let data=JSON.parse(await IOUtils.readUTF8(file));
-					if (data.sourceKey===source.key && (!state.translation || item.id>state.translation.id)) state.translation=item;
+					if (await this.translationSourceKey(file)===source.key && (!state.translation || item.id>state.translation.id)) state.translation=item;
 				}
 			}
 		} catch (error) { Zotero.logError(error); }
@@ -184,8 +195,7 @@ var OCRFlowTaskSidebar = {
 			let path=await item.getFilePath();
 			let file=PathUtils.join(PathUtils.parent(path),"_ocrflow","translation.json");
 			if (await IOUtils.exists(file)) {
-				let data=JSON.parse(await IOUtils.readUTF8(file));
-				state.source=Zotero.Items.getByLibraryAndKey(item.libraryID,data.sourceKey);
+				state.source=Zotero.Items.getByLibraryAndKey(item.libraryID,await this.translationSourceKey(file));
 			}
 		} catch(error) {Zotero.logError(error);}
 		if (this.views.get(view.window)===view && view.translationContext===state) this.render(view);
@@ -331,7 +341,7 @@ var OCRFlowTaskSidebar = {
 			path.setAttribute("d","M16.6 8a6.7 6.7 0 0 0-11-3.1L3 7.5m0-4v4h4M3.4 12a6.7 6.7 0 0 0 11 3.1l2.6-2.6m0 4v-4h-4");icon.append(path);
 			heading.append(icon,make("strong","本次更新"),make("span",`v${version}`,"of-update-version",true));notice.append(heading);
 			let updates=make("ul",undefined,"of-update-list");
-			for(let [label,text] of [["MCP 服务","“Agent 接入”改名为“MCP 服务”，并可查看连接过的客户端。"],["EPUB 缺图","书中个别图片链接失效时不再整本转换失败；正文照常保存，任务详情列出缺失的图片。"]]) {
+			for(let [label,text] of [["任务队列","某个文件的格式不受支持时，其他任务照常执行。"],["Office 图片","MarkItDown 未返回图片时，Word、PPT 的正文照常保存。"],["双语译文","图片较多的书籍保存译文时不再长时间卡住。"]]) {
 				let item=make("li");item.append(make("strong",label),make("span",text));updates.append(item);
 			}notice.append(updates);
 			let buttons=make("div",undefined,"of-update-actions"),close=action("关闭",()=>this.dismissUpdateNotice(version)),mute=action("不再提醒",()=>this.dismissUpdateNotice(version,true));

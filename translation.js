@@ -61,7 +61,8 @@ Object.assign(DocFlow, {
 				let token = `⟦K${protectedParts.length}⟧`; protectedParts.push(part.literal); return token;
 			}).join("");
 			text = text.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`|\$\$[\s\S]*?\$\$|\$(?:\\.|[^$\n])+\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\[\^[^\]]+\]|\]\([^)]+\)|<\/?(?:table|thead|tbody|tr|th|td)\b[^>]*>|^\s*(?:[-*+]|\d+\.)\s+|\|/gm, value => {
-				let token = `⟦K${protectedParts.length}⟧`; protectedParts.push(value); return token;
+				// Images inside code or formulas were protected above; keep their source, not a nested token.
+				let token = `⟦K${protectedParts.length}⟧`; protectedParts.push(value.replace(/⟦K(\d+)⟧/g, (match, index) => protectedParts[index] ?? match)); return token;
 			});
 			let chunks = this.splitAIText(text, settings, this.translationParagraphBudget(settings));
 			// Do not split protected tokens, even when a very long paragraph exceeds its budget.
@@ -279,6 +280,18 @@ Object.assign(DocFlow, {
 		return scores[0][1] >= words.length * 0.1 && scores[0][1] >= scores[1][1] * 3 ? scores[0][0] : null;
 	},
 
+	// Models trim their replies, so restore the whitespace where a long paragraph was split.
+	joinTranslatedFragments({ fragments, translated }) {
+		return translated.reduce((left, right, index) => {
+			if (!index) return right;
+			let gap = fragments[index - 1].match(/\s*$/)[0] + fragments[index].match(/^\s*/)[0];
+			left = left.trimEnd(); right = right.trimStart();
+			if (gap.includes("\n")) return left + gap + right;
+			if (/[\u3000-\u9fff\uff00-\uffef]$/.test(left) || /^[\u3000-\u9fff\uff00-\uffef]/.test(right)) return left + right;
+			return left + (gap || (/[\p{L}\p{N}.,;:!?]$/u.test(left) && /^[\p{L}\p{N}]/u.test(right) ? " " : "")) + right;
+		}, "");
+	},
+
 	async runAlignedTranslationTask(task) {
 		let settings = task.settings, signal = task.controller.signal;
 		let status = text => { signal.throwIfAborted(); task.detail = text; this.setTaskStep?.(task, task.saving ? "save" : "work", task.saving ? "保存译文" : "逐段翻译", text); this.refreshParseQueueDialog(); };
@@ -374,7 +387,7 @@ Object.assign(DocFlow, {
 		signal.throwIfAborted();
 		let pairs = units.map(unit => {
 			let complete = unit.translated.filter(Boolean).length === unit.fragments.length;
-			let translated = complete ? unit.prefix + unit.translated.join("").replace(/⟦K(\d+)⟧/g, (_m, index) => unit.protectedParts[Number(index)]) : "**未翻译**\n\n" + unit.source;
+			let translated = complete ? unit.prefix + this.joinTranslatedFragments(unit).replace(/⟦K(\d+)⟧/g, (_m, index) => unit.protectedParts[Number(index)]) : "**未翻译**\n\n" + unit.source;
 			return { id: unit.id, source: unit.source, translated, page: unit.page, pages: unit.pages, pageUnit:unit.pageUnit, complete };
 		});
 		let completed = pairs.filter(pair => pair.complete).length;

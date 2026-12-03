@@ -114,14 +114,14 @@ Object.assign(DocFlow, {
 				part.jobID = jobID; part.submitting = false;
 				options.onStatus?.({phase:"PaddleOCR 等待云端处理", jobID}); await options.checkpoint?.();
 				}
-				let deadline = Date.now() + (settings.localJobTimeoutMS || 7200000), job;
+				let waitLimit = settings.localJobTimeoutMS ?? 7200000, started = Date.now(), job;
 				do {
 					signal?.throwIfAborted();
 					job = (await this.paddleRequest(`${config.baseURL}/jobs/${encodeURIComponent(jobID)}`, { headers }, signal)).data;
 					options.onStatus?.({ phase: `PaddleOCR 第 ${index + 1}/${parts.length} 批：${job?.state || "等待"}`, jobID });
 					if (job?.state === "failed") { part.jobID = null; part.submitting = false; await options.checkpoint?.(); throw new Error(job.errorMsg || "PaddleOCR 任务失败"); }
 					if (job?.state === "done") break;
-					if (Date.now() > deadline) throw new Error("PaddleOCR 等待超时，请重试");
+					if (waitLimit > 0 && Date.now() - started > waitLimit) throw new Error("PaddleOCR 等待超时，请重试");
 					await this.delayParsePoll(settings.pollIntervalMS || 5000, { signal });
 				} while (true);
 				let url = job.resultUrl?.jsonUrl;
@@ -130,7 +130,11 @@ Object.assign(DocFlow, {
 				let text = await response.text(), batch = [];
 				rawFiles.push({ name: `part-${index + 1}.jsonl`, text });
 				for (let line of text.split(/\r?\n/).filter(line => line.trim())) batch.push(...(JSON.parse(line).result?.layoutParsingResults || []));
-				if (batch.length !== part.count) throw new Error(`PaddleOCR 结果页数不完整：提交 ${part.count} 页，返回 ${batch.length} 页`);
+				if (batch.length !== part.count) {
+					// This finished job can never become complete; a retry must submit the part again.
+					part.jobID = null; await options.checkpoint?.();
+					throw new Error(`PaddleOCR 结果页数不完整：提交 ${part.count} 页，返回 ${batch.length} 页`);
+				}
 				part.pages = batch; part.rawText = text; await options.checkpoint?.();
 				pages.push(...batch);
 			}
@@ -143,7 +147,7 @@ Object.assign(DocFlow, {
 			if (/^https?:\/\//.test(resource)) {
 				let response = await this.paddleRequest(resource, {}, signal, settings.timeoutMS, false);
 				imageBytes = new Uint8Array(await response.arrayBuffer());
-			} else imageBytes = Uint8Array.from(atob(resource.replace(/^data:[^,]+,/, "")), c => c.charCodeAt(0));
+			} else imageBytes = this.base64ToBytes(resource.replace(/^data:[^,]+,/, ""));
 			let marker = `docflow-image://img-${images.length + 1}`;
 			images.push({ marker, fileName: name, mimeType: this.guessMimeType(name), bytes: imageBytes });
 			for (let block of document.blocks) if (block.fragments[0].page === pages.indexOf(page) + 1) block.text = block.text.split(name).join(marker);
