@@ -772,19 +772,105 @@ Object.assign(DocFlow, {
 		let request = (path, extra = {}, ownController = controller) => this.withTimeout(() => OCRFlowMarker.request(base + path,
 			{headers, signal:ownController.signal, ...extra}), settings.timeoutMS || 1200000, "Marker 请求").catch(error => { if (error.name === "TimeoutError") ownController.abort(); throw error; });
 		try {
-			let jobID = options.jobID, job, total = 0;
-			let readJob = async path => {
+			let jobID = options.jobID, job, total = 0, work = options.markerState || {};
+			let layout = settings.outputFormat === "html" && settings.htmlLayout !== "markdown";
+			// Parts are reused only with the server and options that produced them.
+			let key = JSON.stringify([base, config.mode, !!config.forceOCR, layout]);
+			if (work.parts && work.key !== key) { delete work.parts; jobID = null; }
+			let partStatus = () => work.parts ? {parts:work.parts.map(part => ({name:`第 ${part.start + 1}–${part.end} 页`, start:part.start + 1, end:part.end,
+				state:part.result ? "done" : part.state || "queued", completed:part.result ? part.end - part.start : part.completed || 0, total:part.end - part.start}))} : {};
+			let readJob = async (path, id = jobID) => {
 				for(let attempt=0;;attempt++) {
 					try { return await request(path); }
 					catch(error) {
 						signal?.throwIfAborted();
 						if(!["TypeError","NetworkError"].includes(error.name)&&![502,503,504].includes(error.status))throw error;
-						if(attempt===3) { let lost=new Error(`Marker 连接中断，原任务 ${jobID} 已保留；可继续等待以重新连接，无需重新上传。`);lost.name="MarkerConnectionError";throw lost; }
-						options.onStatus?.({phase:"Marker · reconnecting",jobID,displayText:`Marker 连接暂时中断，正在重连（${attempt+1}/3）；保留原任务，不重复上传`});
+						if(attempt===3) { let lost=new Error(`Marker 连接中断，原任务 ${id} 已保留；可继续等待以重新连接，无需重新上传。`);lost.name="MarkerConnectionError";throw lost; }
+						options.onStatus?.({phase:"Marker · reconnecting",jobID:id,displayText:`Marker 连接暂时中断，正在重连（${attempt+1}/3）；保留原任务，不重复上传`});
 						await this.delayParsePoll(2000*2**attempt,{signal:controller.signal});
 					}
 				}
 			};
+			let submit = async (bytes, fileName, text, pageProgress, part = null) => {
+				let win = Zotero.getMainWindow(), form = new win.FormData();
+				form.append("file", new win.Blob([bytes], {type:"application/pdf"}), fileName);
+				for (let [name, value] of Object.entries({output_format:"markdown", paginate_output:"true", force_ocr:String(config.forceOCR), mode:config.mode})) form.append(name, value);
+				if (layout) form.append("include_layout", "true");
+				options.onStatus?.({phase:"提交 Marker 任务",jobID:null,stage:"submitting",displayText:text,pageProgress,...partStatus()});
+				await options.checkpoint?.(); signal?.throwIfAborted();
+				// A client-chosen ID lets cancellation reach this job even if the upload response is lost.
+				let submitJobID=Array.from(win.crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("");
+				form.append("job_id", submitJobID);
+				// A part records its ID first, so a resumed task can ask whether the server received it.
+				if (part) { Object.assign(part, {submitJobID, state:"uploading"}); delete part.jobID; await options.checkpoint?.(); }
+				options.onStatus?.({phase:"提交 Marker 任务",stage:"uploading",submitJobID,displayText:text});
+				// Collect the task ID even if cancellation is requested during submission, then cancel that exact server job.
+				let created;
+				try { created = await request("/v1/parse/jobs", {method:"POST",body:form}, this.createAbortController()); }
+				catch (error) { if (error.status) options.onStatus?.({stage:"rejected",submitJobID:null}); throw error; }
+				if (!created.job_id) throw new Error("Marker 未返回任务 ID，请检查任务服务是否已更新。");
+				return created;
+			};
+			let wait = async (job, id, pages, part = null) => {
+				let path = `/v1/parse/jobs/${encodeURIComponent(id)}`, started = Date.now(), offset = part?.start || 0;
+				let label = part ? `第 ${part.index + 1}/${work.parts.length} 部分（第 ${part.start + 1}–${part.end} 页）：` : "";
+				for (;;) {
+					let progress = job.progress?.total > 0 ? job.progress : {completed:0,total:pages,unit:"页"};
+					let detail = `${job.detail || job.stage || job.status}；任务 ${id}`;
+					if (job.status === "queued") detail = `服务端排队中，等待前面的文档处理完成；本文件尚未开始识别${progress.total ? `（${progress.total} 页）` : ""}；任务 ${id}`;
+					else if (progress.total) detail += `；${progress.completed}/${progress.total} 页`;
+					if (part) Object.assign(part, {state:job.status === "queued" ? "pending" : "running", completed:progress.completed || 0});
+					let pageProgress = job.status !== "queued" && progress.total ? (part ? {completed:offset + progress.completed, total:work.totalPages, unit:"页"} : progress)
+						: offset ? {completed:offset, total:work.totalPages, unit:"页"} : null;
+					options.onStatus?.({phase:"Marker · " + (job.status === "queued" ? "queued" : job.stage || job.status),displayText:label + detail,jobID:id,pageProgress,...partStatus()});
+					signal?.throwIfAborted();
+					if (job.status === "completed") break;
+					if (["failed", "canceled"].includes(job.status)) throw new Error(job.error || job.detail || "Marker 任务未完成");
+					if (settings.localJobTimeoutMS > 0 && Date.now() - started >= settings.localJobTimeoutMS) {
+						let error = new Error(`Marker 等待达到上限；任务 ${id} 仍保留在服务端，可继续等待。`);error.name="MarkerJobWaitTimeout";throw error;
+					}
+					await this.delayParsePoll(settings.pollIntervalMS || 1000, {signal:controller.signal});
+					job = await readJob(path, id);
+				}
+				let response = await readJob(path + "/result", id); signal?.throwIfAborted();
+				return {job, response};
+			};
+			// Long PDFs go to the server as parts, one at a time; finished parts survive failures and restarts.
+			let runParts = async pdf => {
+				for (let part of work.parts) {
+					if (part.result) continue;
+					signal?.throwIfAborted();
+					let job = null, id = null;
+					for (let candidate of [part.jobID, part.submitJobID]) {
+						if (!candidate || job) continue;
+						try { job = await readJob(`/v1/parse/jobs/${encodeURIComponent(candidate)}`, candidate); id = candidate; }
+						catch (error) { if (error.status !== 404) throw error; }
+					}
+					if (!job || ["failed", "canceled"].includes(job.status)) {
+						if (!pdf) {
+							options.onStatus?.({phase:"读取 Marker PDF", displayText:"读取 PDF，准备分部分上传"});
+							pdf = (await this.loadPDFForParsing(await IOUtils.read(await attachment.getFilePath()), options)).pdf; signal?.throwIfAborted();
+						}
+						let piece = await this.getPDFLibrary().PDFDocument.create();
+						for (let page of await piece.copyPages(pdf, pdf.getPageIndices().slice(part.start, part.end))) piece.addPage(page);
+						let name = (attachment.attachmentFilename || "document.pdf").replace(/\.pdf$/i, "") + `-pages-${part.start + 1}-${part.end}.pdf`;
+						job = await submit(await piece.save(), name, `正在上传第 ${part.start + 1}–${part.end} 页（共 ${work.totalPages} 页）`,
+							part.start ? {completed:part.start, total:work.totalPages, unit:"页"} : null, part);
+						id = job.job_id;
+					}
+					part.jobID = id;
+					options.onStatus?.({jobID:id});
+					await options.checkpoint?.();
+					let {response} = await wait(job, id, part.end - part.start, part);
+					part.result = {...this.markerPiece(response, part.start), rawFile:{name:`part-${part.index + 1}-response.json`, text:JSON.stringify(response)}};
+					part.state = "done";
+					await options.checkpoint?.();
+				}
+				let result = this.markerResult(work.parts.map(part => part.result), work.totalPages);
+				delete work.parts;
+				return result;
+			};
+			if (work.parts) return await runParts(null);
 			if (jobID) {
 				try { job = await readJob(`/v1/parse/jobs/${encodeURIComponent(jobID)}`); }
 				catch (error) { if (error.status !== 404) throw error; }
@@ -794,57 +880,56 @@ Object.assign(DocFlow, {
 				options.onStatus?.({phase:"读取 Marker PDF", displayText:"读取整份 PDF，准备一次上传"});
 				let bytes = await IOUtils.read(await attachment.getFilePath()); signal?.throwIfAborted();
 				let prepared=await this.loadPDFForParsing(bytes,options);bytes=prepared.bytes;total=prepared.pdf.getPageCount();signal?.throwIfAborted();
-				let win = Zotero.getMainWindow(), form = new win.FormData();
-				form.append("file", new win.Blob([bytes], {type:"application/pdf"}), attachment.attachmentFilename || "document.pdf");
-				for (let [name, value] of Object.entries({output_format:"markdown", paginate_output:"true", force_ocr:String(config.forceOCR), mode:config.mode})) form.append(name, value);
-				if (settings.outputFormat === "html" && settings.htmlLayout !== "markdown") form.append("include_layout", "true");
-				options.onStatus?.({phase:"提交 Marker 任务",jobID:null,stage:"submitting",displayText:`正在上传整份 PDF（${total} 页）`,pageProgress:{completed:0,total,unit:"页"}});
-				await options.checkpoint?.(); signal?.throwIfAborted();
-				// A client-chosen ID lets cancellation reach this job even if the upload response is lost.
-				let submitJobID=Array.from(win.crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("");
-				form.append("job_id", submitJobID);
-				options.onStatus?.({phase:"提交 Marker 任务",stage:"uploading",submitJobID,displayText:`正在上传整份 PDF（${total} 页）`});
-				// Collect the task ID even if cancellation is requested during submission, then cancel that exact server job.
-				try { job = await request("/v1/parse/jobs", {method:"POST",body:form}, this.createAbortController()); }
-				catch (error) { if (error.status) options.onStatus?.({stage:"rejected",submitJobID:null}); throw error; }
+				if (total > this.markerPartPages) {
+					Object.assign(work, {key, totalPages:total, parts:[]});
+					for (let start = 0; start < total; start += this.markerPartPages) work.parts.push({index:work.parts.length, start, end:Math.min(total, start + this.markerPartPages)});
+					return await runParts(prepared.pdf);
+				}
+				job = await submit(bytes, attachment.attachmentFilename || "document.pdf", `正在上传整份 PDF（${total} 页）`, {completed:0,total,unit:"页"});
 				jobID = job.job_id;
-				if (!jobID) throw new Error("Marker 未返回任务 ID，请检查任务服务是否已更新。");
 			}
 			options.onStatus?.({jobID});
 			await options.checkpoint?.();
-			let path = `/v1/parse/jobs/${encodeURIComponent(jobID)}`, started = Date.now();
-			for (;;) {
-				let progress = job.progress?.total > 0 ? job.progress : {completed:0,total,unit:"页"};
-				let detail = `${job.detail || job.stage || job.status}；任务 ${jobID}`;
-				if (job.status === "queued") detail = `服务端排队中，等待前面的文档处理完成；本文件尚未开始识别${progress.total ? `（${progress.total} 页）` : ""}；任务 ${jobID}`;
-				else if (progress.total) detail += `；${progress.completed}/${progress.total} 页`;
-				options.onStatus?.({phase:"Marker · " + (job.status === "queued" ? "queued" : job.stage || job.status),displayText:detail,jobID,pageProgress:job.status !== "queued" && progress.total ? progress : null});
-				signal?.throwIfAborted();
-				if (job.status === "completed") break;
-				if (["failed", "canceled"].includes(job.status)) throw new Error(job.error || job.detail || "Marker 任务未完成");
-				if (settings.localJobTimeoutMS > 0 && Date.now() - started >= settings.localJobTimeoutMS) {
-					let error = new Error(`Marker 等待达到上限；任务 ${jobID} 仍保留在服务端，可继续等待。`);error.name="MarkerJobWaitTimeout";throw error;
-				}
-				await this.delayParsePoll(settings.pollIntervalMS || 1000, {signal:controller.signal});
-				job = await readJob(path);
-			}
-			let response = await readJob(path + "/result"); signal?.throwIfAborted();
-			if (typeof response.output !== "string") throw new Error("Marker 未返回完整 Markdown。");
-			let result = {rawMarkdownText:response.output, markdownText:response.output.replace(/^\{(\d+)\}-{48}[ \t]*$/gm, (_m, page) => `<!-- 第 ${Number(page) + 1} 页 -->`),
-				embeddedImages:[], rawFiles:[{name:"response.json",text:JSON.stringify(response)}], recognition:{source:"marker"}};
-			for (let [name, encoded] of Object.entries(response.images || {})) {
-				result.embeddedImages.push({marker:`docflow-image://img-${result.embeddedImages.length + 1}`,entryName:name,fileName:this.fileNameFromPath(name),mimeType:this.guessMimeType(name),bytes:this.base64ToBytes(encoded)});
-			}
-			this.normalizeResultImages(result);
-			result.document = OCRFlowDocument.fromMarkdown(result.markdownText,"marker",text=>this.splitTranslationBlocks(text));
-			if (response.layout) result.document.layout = OCRFlowLayout.marker(response.layout, this);
-			let pages = job.progress?.total || total;
-			for (let page=1;page<=pages;page++) if (!result.document.pages.some(row=>row.page===page)) result.document.pages.push({page,printed:null});
-			result.document.pages.sort((a,b)=>a.page-b.page);result.markdownText=OCRFlowDocument.render(result.document);
-			if (!result.markdownText.trim()) throw new Error("Marker 未识别到可保存的正文或图片。");
-			return result;
+			let done = await wait(job, jobID, total);
+			return this.markerResult([{...this.markerPiece(done.response, 0), rawFile:{name:"response.json",text:JSON.stringify(done.response)}}], done.job.progress?.total || total);
 		} catch (error) { controller.abort(); throw error; }
 		finally { signal?.removeEventListener("abort",abort); }
+	},
+
+	// Longer PDFs are sent to a self-hosted Marker server as parts of this many pages.
+	markerPartPages: 100,
+
+	// One Marker result with its page numbers moved to the part's place in the whole PDF.
+	markerPiece(response, start = 0) {
+		if (typeof response.output !== "string") throw new Error("Marker 未返回完整 Markdown。");
+		let piece = {rawMarkdownText:response.output, markdownText:response.output.replace(/^\{(\d+)\}-{48}[ \t]*$/gm, (_m, page) => `<!-- 第 ${Number(page) + 1 + start} 页 -->`),
+			embeddedImages:[], layout:response.layout ? OCRFlowLayout.marker(response.layout, this).map(page => ({...page, page:page.page + start})) : null};
+		for (let [name, encoded] of Object.entries(response.images || {})) {
+			piece.embeddedImages.push({marker:`docflow-image://img-${piece.embeddedImages.length + 1}`,entryName:name,fileName:this.fileNameFromPath(name),mimeType:this.guessMimeType(name),bytes:this.base64ToBytes(encoded)});
+		}
+		// Image names repeat between parts, so link them to this part's images now.
+		this.normalizeResultImages(Object.assign(piece, {document:{blocks:[], layout:piece.layout || []}}));
+		delete piece.document;
+		return piece;
+	},
+
+	markerResult(pieces, pages) {
+		let embeddedImages = [], markdown = [], layout = [];
+		for (let piece of pieces) {
+			let markers = new Map();
+			for (let image of piece.embeddedImages) { let marker = `docflow-image://img-${embeddedImages.length + 1}`; markers.set(image.marker, marker); embeddedImages.push({...image, marker}); }
+			let rewrite = text => String(text || "").replace(/docflow-image:\/\/img-\d+/g, marker => markers.get(marker) || marker);
+			markdown.push(rewrite(piece.markdownText));
+			for (let page of piece.layout || []) layout.push({...page, regions:page.regions.map(region => ({...region, text:rewrite(region.text)}))});
+		}
+		let result = {rawMarkdownText:pieces.map(piece => piece.rawMarkdownText).join("\n\n"), markdownText:markdown.join("\n\n"),
+			embeddedImages, rawFiles:pieces.map(piece => piece.rawFile), recognition:{source:"marker"}};
+		result.document = OCRFlowDocument.fromMarkdown(result.markdownText,"marker",text=>this.splitTranslationBlocks(text));
+		if (pieces.some(piece => piece.layout)) result.document.layout = layout;
+		for (let page=1;page<=pages;page++) if (!result.document.pages.some(row=>row.page===page)) result.document.pages.push({page,printed:null});
+		result.document.pages.sort((a,b)=>a.page-b.page);result.markdownText=OCRFlowDocument.render(result.document);
+		if (!result.markdownText.trim()) throw new Error("Marker 未识别到可保存的正文或图片。");
+		return result;
 	},
 
 	recognitionSupports(service, ext) {

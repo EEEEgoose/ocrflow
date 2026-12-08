@@ -686,6 +686,7 @@ DocFlow = {
 				cloudState: task.cloudState ||= {},
 				localTaskState: task.localTaskState ||= {},
 				paddleState: task.paddleState ||= {},
+				markerState: task.markerState ||= {},
 				checkpoint: () => this.taskRecovery?.flush(),
 				signal: task.controller.signal,
 				onStatus: status => {
@@ -701,7 +702,7 @@ DocFlow = {
 				}
 			});
 		}
-		if (task.parsedResult) { task.paddleState = null; task.stage = "processing"; }
+		if (task.parsedResult) { task.paddleState = null; task.markerState = null; task.stage = "processing"; }
 		await this.taskRecovery?.flush();
 		this.setTaskStep?.(task, "structure", "整理文档结构", "恢复脚注、图注与来源，保留原始数据");
 		if (this.finalizeDocument) this.finalizeDocument(task.parsedResult, task.settings.parserService);

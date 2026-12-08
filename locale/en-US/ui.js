@@ -1091,6 +1091,8 @@ var OCRFlowEnglish = {
   "MarkItDown 未返回图片时，Word、PPT 的正文照常保存。": " that MarkItDown does not return no longer stop Word and PowerPoint text from being saved.",
   "双语译文": "Bilingual translations",
   "图片较多的书籍保存译文时不再长时间卡住。": " of books with many images no longer freeze Zotero while saving.",
+  "Marker 长文档": "Long Marker documents",
+  "自部署 Marker 按每 100 页分部分识别超过 100 页的 PDF；失败或重启后只重做未完成的部分。": " are recognized by self-hosted Marker in parts of 100 pages; after a failure or restart only unfinished parts run again.",
   "EPUB 缺图": "Missing EPUB images",
   "“Agent 接入”改名为“MCP 服务”，并可查看连接过的客户端。": " replaces Agent access in Settings and lists the clients that have connected.",
   "书中个别图片链接失效时不再整本转换失败；正文照常保存，任务详情列出缺失的图片。": " no longer fail the whole conversion when an image link in the book is broken; the text is saved and the task details list the missing images.",

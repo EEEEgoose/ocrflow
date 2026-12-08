@@ -2,7 +2,7 @@ var OCRFlowTaskRecovery = {
 	fields: ["id", "kind", "title", "state", "detail", "error", "settings", "attachment", "parentItem", "source", "mineruSource",
 		"explicitSource", "resultAttachment", "jobID", "cancelJobID", "cancelSettings", "displaySettings", "parsedResult", "translation",
 		"partial", "force", "outlineRunID", "organizeSourceID", "metadataSourceID", "metadataCompleted", "renameCompleted", "organizeResults", "parseWarning",
-		"cloudState", "cloudStateB", "paddleState", "paddleStateB", "localTaskState", "localTaskStateB", "secondJobID", "ocrBaseSaved", "aiCorrectedResult", "waitingForSource", "requiredParseID", "needsRecognition",
+		"cloudState", "cloudStateB", "paddleState", "paddleStateB", "localTaskState", "localTaskStateB", "markerState", "markerStateB", "secondJobID", "ocrBaseSaved", "aiCorrectedResult", "waitingForSource", "requiredParseID", "needsRecognition",
 		"steps", "phase", "progress", "parts", "cancelFailed", "cancelRequested", "titleTranslation", "titleTranslationPending", "summaryResult", "metadataResult", "parentMetadata", "hasChangesReport", "collationStatus",
 		"collationAIStatus", "collationAutoApplied", "collationFindings", "collationMissing", "stage", "submitJobID"],
 	// Stage names are persisted: never rename one, only add new names.
@@ -95,7 +95,7 @@ var OCRFlowTaskRecovery = {
 		}
 		if (task.organizeStages) record.organizeStages = Object.fromEntries(Object.entries(task.organizeStages).map(([kind, stage]) =>
 			[kind, {...stage, task:stage.task ? this.pack(stage.task) : undefined}]));
-		if (task.state === "completed") for (let name of ["translation", "parsedResult", "organizeStages", "cloudState", "cloudStateB", "paddleState", "ocrBaseSaved", "aiCorrectedResult"]) delete record[name];
+		if (task.state === "completed") for (let name of ["translation", "parsedResult", "organizeStages", "cloudState", "cloudStateB", "paddleState", "markerState", "markerStateB", "ocrBaseSaved", "aiCorrectedResult"]) delete record[name];
 		return record;
 	},
 

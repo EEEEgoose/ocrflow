@@ -193,3 +193,88 @@ test('explicit Marker PDF defaults capture their own API regardless of the servi
  assert.equal(local.markerSettings.baseURL,'http://local.example');
  assert.equal(cloud.markerSettings.apiType,'cloud');
 });
+
+function partsSetup({pages=250,fail=null}={}){
+ const s=setup(),jobs=new Map(),uploads=[],reads={count:0};
+ const pdf=(async()=>{const doc=await PDFDocument.create();for(let i=0;i<pages;i++)doc.addPage([200,200]);return doc.save();})();
+ s.context.IOUtils.read=async()=>{reads.count++;return pdf;};
+ s.context.fetch=async(url,options={})=>{
+  s.calls.push({url,options});
+  if(options.method==='POST'){
+   const form=options.body,id=form.get('job_id'),count=(await PDFDocument.load(await form.get('file').arrayBuffer())).getPageCount();
+   uploads.push({id,name:form.get('file').name,count});jobs.set(id,{count,polls:0});return s.response({job_id:id,status:'queued',stage:'queued',progress:{completed:0,total:0}});
+  }
+  const id=decodeURIComponent(url.match(/jobs\/([^/]+)/)[1]),job=jobs.get(id);
+  if(!job)return {ok:false,status:404,text:async()=> 'missing'};
+  if(url.endsWith('/result'))return s.response({success:true,images:{'_page_0_Figure_1.jpeg':btoa('img-'+id)},
+   output:Array.from({length:job.count},(_,page)=>`{${page}}${'-'.repeat(48)}\n\n${page?'':'![](_page_0_Figure_1.jpeg)\n\n'}Page ${page} of ${id}.`).join('\n\n'),
+   layout:{children:[{bbox:[0,0,200,200],children:[{block_type:'Picture',html:'<img src="_page_0_Figure_1.jpeg">',bbox:[1,1,9,9]}]}]}});
+  const status=fail?.(id,job)||(++job.polls>1?'completed':'running');
+  return s.response({job_id:id,status,stage:status,error:status==='failed'?'GPU out of memory':'',progress:{completed:status==='completed'?job.count:1,total:job.count,unit:'页'}});
+ };
+ return {...s,uploads,reads,jobs};
+}
+
+test('Marker splits a long PDF into parts of 100 pages and merges pages, images and layout in order',async()=>{
+ const s=partsSetup(),statuses=[],state={},checkpoints=[];
+ const result=await s.m.parseWithMarker(s.attachment,{...s.settings,outputFormat:'html'},{markerState:state,onStatus:row=>statuses.push(row),checkpoint:async()=>checkpoints.push(JSON.stringify(state.parts?.map(part=>!!part.result)))});
+ assert.deepEqual(s.uploads.map(row=>row.count),[100,100,50]);
+ assert.deepEqual(s.uploads.map(row=>row.name),['scan-pages-1-100.pdf','scan-pages-101-200.pdf','scan-pages-201-250.pdf']);
+ assert.equal(s.reads.count,1);assert.equal(s.calls.filter(row=>row.options.method==='DELETE').length,0);
+ assert.deepEqual(Array.from(result.document.pages,page=>page.page),Array.from({length:250},(_,index)=>index+1));
+ assert(result.markdownText.includes('Page 49 of '+s.uploads[2].id));
+ assert.equal(result.markdownText.match(/<!--ocrflow-page:201(?:\D|$)/g).length,1);
+ assert.deepEqual(Array.from(result.embeddedImages,image=>new TextDecoder().decode(image.bytes)),s.uploads.map(row=>'img-'+row.id));
+ for(const n of [1,2,3])assert(result.markdownText.includes('docflow-image://img-'+n));
+ assert.deepEqual(Array.from(result.document.layout,page=>page.page),[1,101,201]);
+ assert.deepEqual(Array.from(result.document.layout,page=>page.regions[0].text),['![](docflow-image://img-1)','![](docflow-image://img-2)','![](docflow-image://img-3)']);
+ assert.deepEqual(Array.from(result.rawFiles,file=>file.name),['part-1-response.json','part-2-response.json','part-3-response.json']);
+ assert(statuses.some(row=>row.pageProgress?.completed===101&&row.pageProgress.total===250));
+ assert(statuses.some(row=>row.parts?.length===3&&row.parts[0].state==='done'&&row.parts[1].state==='running'));
+ assert(statuses.some(row=>/第 2\/3 部分（第 101–200 页）/.test(row.displayText||'')));
+ assert(checkpoints.includes('[true,false,false]'));assert.equal(state.parts,undefined);
+});
+
+test('a resumed long Marker task keeps finished parts and continues the current job without uploading it again',async()=>{
+ const s=partsSetup();let failing=true;
+ s.context.fetch=(fetch=>async(url,options={})=>{const response=await fetch(url,options);
+  if(failing&&options.method==='POST'&&s.uploads.length===2){failing=false;throw Object.assign(new TypeError('NetworkError'),{});}return response;})(s.context.fetch);
+ const state={};
+ await assert.rejects(s.m.parseWithMarker(s.attachment,s.settings,{markerState:state}),/NetworkError/);
+ assert.equal(s.uploads.length,2);assert(state.parts[0].result);assert.equal(state.parts[1].jobID,undefined);assert.equal(state.parts[1].submitJobID,s.uploads[1].id);
+ const result=await s.m.parseWithMarker(s.attachment,s.settings,{markerState:state,jobID:s.uploads[0].id});
+ assert.deepEqual(s.uploads.map(row=>row.count),[100,100,50],'part 2 reached the server and is not uploaded again');
+ assert.equal(result.document.pages.length,250);
+});
+
+test('a failed part is submitted again on retry while finished parts are reused',async()=>{
+ // The server keeps a failed job failed; only the second part's first job fails.
+ const s=partsSetup({fail:id=>id===s.uploads[1]?.id?'failed':null});const state={};
+ await assert.rejects(s.m.parseWithMarker(s.attachment,s.settings,{markerState:state}),/GPU out of memory/);
+ assert.equal(s.uploads.length,2);assert(state.parts[0].result);
+ await s.m.parseWithMarker(s.attachment,s.settings,{markerState:state});
+ assert.deepEqual(s.uploads.map(row=>row.count),[100,100,100,50]);assert.equal(s.uploads.filter(row=>row.count===100).length,3);
+});
+
+test('changed Marker options discard parts recognized with the old ones',async()=>{
+ const s=partsSetup({pages:150}),state={};
+ state.key='["old"]';state.totalPages=150;state.parts=[{index:0,start:0,end:100,result:{markdownText:'stale'}},{index:1,start:100,end:150}];
+ const result=await s.m.parseWithMarker(s.attachment,s.settings,{markerState:state,jobID:'stale-job'});
+ assert.deepEqual(s.uploads.map(row=>row.count),[100,50]);assert(!result.markdownText.includes('stale'));
+});
+
+test('a 100-page PDF is still uploaded once as a whole',async()=>{
+ const s=partsSetup({pages:100});await s.m.parseWithMarker(s.attachment,s.settings,{markerState:{}});
+ assert.deepEqual(s.uploads.map(row=>[row.count,row.name]),[[100,'scan.pdf']]);
+});
+
+test('terminating while a later part uploads cancels that part, not the finished one',async()=>{
+ const s=partsSetup(),fetch=s.context.fetch;let began;const uploading=new Promise(resolve=>began=resolve);
+ s.context.fetch=async(url,options={})=>{if(options.method==='POST'&&s.uploads.length===1){began(options.body.get('job_id'));await new Promise(()=>{});}return fetch(url,options);};
+ const task={kind:'parse',attachment:{...s.attachment,isPDFAttachment:()=>true,getField:()=>'scan.pdf'},settings:{...s.settings},controller:new AbortController()};
+ const running=s.m.runParseTask(task).catch(error=>error);
+ const id=await uploading;assert.equal(task.stage,'uploading');assert.equal(task.submitJobID,id);assert.equal(task.jobID,null);assert(task.markerState.parts[0].result);
+ task.controller.abort();
+ await s.m.finishParseQueueCancellation(task);
+ assert.deepEqual(s.calls.filter(call=>call.options.method==='DELETE').map(call=>call.url),['http://marker.test/v1/parse/jobs/'+id]);
+});

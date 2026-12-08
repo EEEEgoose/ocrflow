@@ -341,7 +341,7 @@ var OCRFlowTaskSidebar = {
 			path.setAttribute("d","M16.6 8a6.7 6.7 0 0 0-11-3.1L3 7.5m0-4v4h4M3.4 12a6.7 6.7 0 0 0 11 3.1l2.6-2.6m0 4v-4h-4");icon.append(path);
 			heading.append(icon,make("strong","本次更新"),make("span",`v${version}`,"of-update-version",true));notice.append(heading);
 			let updates=make("ul",undefined,"of-update-list");
-			for(let [label,text] of [["任务队列","某个文件的格式不受支持时，其他任务照常执行。"],["Office 图片","MarkItDown 未返回图片时，Word、PPT 的正文照常保存。"],["双语译文","图片较多的书籍保存译文时不再长时间卡住。"]]) {
+			for(let [label,text] of [["Marker 长文档","自部署 Marker 按每 100 页分部分识别超过 100 页的 PDF；失败或重启后只重做未完成的部分。"]]) {
 				let item=make("li");item.append(make("strong",label),make("span",text));updates.append(item);
 			}notice.append(updates);
 			let buttons=make("div",undefined,"of-update-actions"),close=action("关闭",()=>this.dismissUpdateNotice(version)),mute=action("不再提醒",()=>this.dismissUpdateNotice(version,true));
