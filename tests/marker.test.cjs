@@ -62,7 +62,7 @@ test('a persistent outage retains the original task for continuation and never s
  const s=setup(),fetch=s.context.fetch,statuses=[];let attempts=0;
  s.context.fetch=async(url,options)=>{if(options.method==='POST')return fetch(url,options);attempts++;throw new TypeError('NetworkError');};
  await assert.rejects(()=>s.m.parseWithMarker(s.attachment,s.settings,{onStatus:row=>statuses.push(row)}),error=>error.name==='MarkerConnectionError'&&error.message.includes('job1'));
- assert.equal(attempts,4);assert.equal(s.calls.filter(row=>row.options.method==='POST').length,1);assert.equal(statuses.at(-1).phase,'Marker · reconnecting');
+ assert.equal(attempts,4);assert.equal(s.calls.filter(row=>row.options.method==='POST').length,1);assert.equal(statuses.filter(row=>!('markerSlots' in row)).at(-1).phase,'Marker · reconnecting');
  s.context.fetch=fetch;s.states.splice(0,s.states.length,s.state('completed',2));s.context.IOUtils.read=()=>{throw Error('must not reread PDF')};
  await s.m.parseWithMarker(s.attachment,s.settings,{jobID:'job1'});assert.equal(s.calls.filter(row=>row.options.method==='POST').length,1);
 });
@@ -123,7 +123,7 @@ test('the upload carries a client-chosen job ID reported before the request is s
  const id=s.calls.find(c=>c.options.method==='POST').options.body.get('job_id');
  assert.match(id,/^[a-f0-9]{32}$/);assert.equal(sentAfter.stage,'uploading');assert.equal(sentAfter.submitJobID,id);
  const t=setup(),rows=[];t.context.fetch=async(url,options)=>options.method==='POST'?{ok:false,status:400,text:async()=> 'bad'}:fetch(url,options);
- await assert.rejects(()=>t.m.parseWithMarker(t.attachment,t.settings,{onStatus:row=>rows.push(row)}),/400/);assert.equal(rows.at(-1).stage,'rejected');
+ await assert.rejects(()=>t.m.parseWithMarker(t.attachment,t.settings,{onStatus:row=>rows.push(row)}),/400/);assert.equal(rows.filter(row=>!('markerSlots' in row)).at(-1).stage,'rejected');
 });
 test('cancelling before the upload is sent terminates without contacting the server',async()=>{
  const s=setup(),task={kind:'parse',started:true,settings:s.settings,phase:'提交 Marker 任务',stage:'submitting'};
@@ -196,6 +196,7 @@ test('explicit Marker PDF defaults capture their own API regardless of the servi
 
 function partsSetup({pages=250,fail=null}={}){
  const s=setup(),jobs=new Map(),uploads=[],reads={count:0};
+ s.m.delayParsePoll=async(_ms,{signal}={})=>{await new Promise(resolve=>setImmediate(resolve));signal?.throwIfAborted();};
  const pdf=(async()=>{const doc=await PDFDocument.create();for(let i=0;i<pages;i++)doc.addPage([200,200]);return doc.save();})();
  s.context.IOUtils.read=async()=>{reads.count++;return pdf;};
  s.context.fetch=async(url,options={})=>{
@@ -206,6 +207,7 @@ function partsSetup({pages=250,fail=null}={}){
   }
   const id=decodeURIComponent(url.match(/jobs\/([^/]+)/)[1]),job=jobs.get(id);
   if(!job)return {ok:false,status:404,text:async()=> 'missing'};
+  if(options.method==='DELETE')return s.response({job_id:id,status:'canceled'});
   if(url.endsWith('/result'))return s.response({success:true,images:{'_page_0_Figure_1.jpeg':btoa('img-'+id)},
    output:Array.from({length:job.count},(_,page)=>`{${page}}${'-'.repeat(48)}\n\n${page?'':'![](_page_0_Figure_1.jpeg)\n\n'}Page ${page} of ${id}.`).join('\n\n'),
    layout:{children:[{bbox:[0,0,200,200],children:[{block_type:'Picture',html:'<img src="_page_0_Figure_1.jpeg">',bbox:[1,1,9,9]}]}]}});
@@ -240,9 +242,9 @@ test('a resumed long Marker task keeps finished parts and continues the current 
  s.context.fetch=(fetch=>async(url,options={})=>{const response=await fetch(url,options);
   if(failing&&options.method==='POST'&&s.uploads.length===2){failing=false;throw Object.assign(new TypeError('NetworkError'),{});}return response;})(s.context.fetch);
  const state={};
- await assert.rejects(s.m.parseWithMarker(s.attachment,s.settings,{markerState:state}),/NetworkError/);
+ await assert.rejects(s.m.parseWithMarker(s.attachment,{...s.settings,markerConcurrency:1},{markerState:state}),/NetworkError/);
  assert.equal(s.uploads.length,2);assert(state.parts[0].result);assert.equal(state.parts[1].jobID,undefined);assert.equal(state.parts[1].submitJobID,s.uploads[1].id);
- const result=await s.m.parseWithMarker(s.attachment,s.settings,{markerState:state,jobID:s.uploads[0].id});
+ const result=await s.m.parseWithMarker(s.attachment,{...s.settings,markerConcurrency:1},{markerState:state,jobID:s.uploads[0].id});
  assert.deepEqual(s.uploads.map(row=>row.count),[100,100,50],'part 2 reached the server and is not uploaded again');
  assert.equal(result.document.pages.length,250);
 });
@@ -250,16 +252,16 @@ test('a resumed long Marker task keeps finished parts and continues the current 
 test('a failed part is submitted again on retry while finished parts are reused',async()=>{
  // The server keeps a failed job failed; only the second part's first job fails.
  const s=partsSetup({fail:id=>id===s.uploads[1]?.id?'failed':null});const state={};
- await assert.rejects(s.m.parseWithMarker(s.attachment,s.settings,{markerState:state}),/GPU out of memory/);
+ await assert.rejects(s.m.parseWithMarker(s.attachment,{...s.settings,markerConcurrency:1},{markerState:state}),/GPU out of memory/);
  assert.equal(s.uploads.length,2);assert(state.parts[0].result);
- await s.m.parseWithMarker(s.attachment,s.settings,{markerState:state});
+ await s.m.parseWithMarker(s.attachment,{...s.settings,markerConcurrency:1},{markerState:state});
  assert.deepEqual(s.uploads.map(row=>row.count),[100,100,100,50]);assert.equal(s.uploads.filter(row=>row.count===100).length,3);
 });
 
 test('changed Marker options discard parts recognized with the old ones',async()=>{
  const s=partsSetup({pages:150}),state={};
  state.key='["old"]';state.totalPages=150;state.parts=[{index:0,start:0,end:100,result:{markdownText:'stale'}},{index:1,start:100,end:150}];
- const result=await s.m.parseWithMarker(s.attachment,s.settings,{markerState:state,jobID:'stale-job'});
+ const result=await s.m.parseWithMarker(s.attachment,{...s.settings,markerConcurrency:1},{markerState:state,jobID:'stale-job'});
  assert.deepEqual(s.uploads.map(row=>row.count),[100,50]);assert(!result.markdownText.includes('stale'));
 });
 
@@ -271,10 +273,80 @@ test('a 100-page PDF is still uploaded once as a whole',async()=>{
 test('terminating while a later part uploads cancels that part, not the finished one',async()=>{
  const s=partsSetup(),fetch=s.context.fetch;let began;const uploading=new Promise(resolve=>began=resolve);
  s.context.fetch=async(url,options={})=>{if(options.method==='POST'&&s.uploads.length===1){began(options.body.get('job_id'));await new Promise(()=>{});}return fetch(url,options);};
- const task={kind:'parse',attachment:{...s.attachment,isPDFAttachment:()=>true,getField:()=>'scan.pdf'},settings:{...s.settings},controller:new AbortController()};
+ const task={kind:'parse',attachment:{...s.attachment,isPDFAttachment:()=>true,getField:()=>'scan.pdf'},settings:{...s.settings,markerConcurrency:1},controller:new AbortController()};
  const running=s.m.runParseTask(task).catch(error=>error);
  const id=await uploading;assert.equal(task.stage,'uploading');assert.equal(task.submitJobID,id);assert.equal(task.jobID,null);assert(task.markerState.parts[0].result);
  task.controller.abort();
  await s.m.finishParseQueueCancellation(task);
  assert.deepEqual(s.calls.filter(call=>call.options.method==='DELETE').map(call=>call.url),['http://marker.test/v1/parse/jobs/'+id]);
+});
+
+test('long PDF parts run up to the OCR concurrency at a time and still merge in page order',async()=>{
+ for(const limit of [1,2,3]){
+  const s=partsSetup({pages:350});let active=0,most=0;const fetch=s.context.fetch;
+  s.context.fetch=async(url,options={})=>{if(options.method==='POST'){active++;most=Math.max(most,active);}const response=await fetch(url,options);if(url.endsWith('/result'))active--;return response;};
+  const statuses=[];const result=await s.m.parseWithMarker(s.attachment,{...s.settings,markerConcurrency:limit},{markerState:{},onStatus:row=>statuses.push(row)});
+  assert.equal(most,limit);assert.equal(s.uploads.length,4);assert.equal(s.reads.count,1);
+  assert.deepEqual(Array.from(result.document.pages,page=>page.page),Array.from({length:350},(_,index)=>index+1));
+  assert(result.markdownText.indexOf('Page 0 of '+s.uploads.find(row=>row.name.endsWith('-pages-301-350.pdf')).id)>result.markdownText.indexOf('Page 99 of '+s.uploads.find(row=>row.name.endsWith('-pages-1-100.pdf')).id));
+  const pages=statuses.filter(row=>row.pageProgress?.total===350).map(row=>row.pageProgress.completed);
+  assert.deepEqual(pages,[...pages].sort((a,b)=>a-b),'combined page progress never goes back');
+  if(limit>1)assert(statuses.some(row=>row.parts?.filter(part=>!['queued','done'].includes(part.state)).length===limit));
+ }
+});
+
+test('a failing part stops the parts running beside it, and a retry continues their server jobs',async()=>{
+ let hold=true;const s=partsSetup({fail:id=>id===s.uploads[0]?.id?'failed':hold?'running':null}),state={};
+ await assert.rejects(s.m.parseWithMarker(s.attachment,s.settings,{markerState:state}),/GPU out of memory/);
+ assert.equal(s.uploads.length,2);assert.equal(state.parts[1].jobID,s.uploads[1].id);assert.equal(state.parts[1].result,undefined);hold=false;
+ const result=await s.m.parseWithMarker(s.attachment,s.settings,{markerState:state});
+ assert.deepEqual(s.uploads.map(row=>row.name.replace(/^scan-pages-/,'')).sort(),['1-100.pdf','1-100.pdf','101-200.pdf','201-250.pdf'],'only the failed part is uploaded again');
+ assert.equal(result.document.pages.length,250);
+});
+
+test('terminating while parts run together cancels every unfinished part',async()=>{
+ const s=partsSetup({fail:()=>'running'}),fetch=s.context.fetch;let began;const both=new Promise(resolve=>began=resolve);
+ s.context.fetch=async(url,options={})=>{const response=await fetch(url,options);if(options.method==='POST'&&s.uploads.length===2)began();return response;};
+ const task={kind:'parse',attachment:{...s.attachment,isPDFAttachment:()=>true,getField:()=>'scan.pdf'},settings:{...s.settings},controller:new AbortController()};
+ const running=s.m.runParseTask(task).catch(error=>error);
+ await both;await new Promise(resolve=>setImmediate(resolve));
+ task.controller.abort();await running;
+ await s.m.finishParseQueueCancellation(task);
+ assert.deepEqual(s.calls.filter(call=>call.options.method==='DELETE').map(call=>call.url).sort(),s.uploads.map(row=>'http://marker.test/v1/parse/jobs/'+row.id).sort());
+ assert.equal(task.cancelFailed,false);
+});
+
+test('documents and long PDF parts share one OCR concurrency on the same Marker server',async()=>{
+ const s=partsSetup({pages:200});let active=0,most=0;const fetch=s.context.fetch,slots=[];
+ s.context.fetch=async(url,options={})=>{if(options.method==='POST'){active++;most=Math.max(most,active);}const response=await fetch(url,options);if(url.endsWith('/result'))active--;return response;};
+ const settings={...s.settings,markerConcurrency:3};
+ const runs=[0,1,2].map(index=>s.m.parseWithMarker({...s.attachment,id:index+1},settings,{markerState:{},onStatus:row=>{if('markerSlots' in row)slots.push(row.markerSlots);}}));
+ for(const result of await Promise.all(runs))assert.equal(result.document.pages.length,200);
+ assert.equal(s.uploads.length,6);assert.equal(most,3,'three books of two parts never run more than three server jobs together');
+ assert.deepEqual(slots.slice(0,3),[2,2,2]);assert.equal(s.m.markerSlotPools.size,0);
+});
+
+test('the queue reserves one slot per part of a long PDF before starting other books',async()=>{
+ const s=setup();s.m.resolveTaskPrerequisites=()=>true;s.m.refreshParseQueueDialog=()=>{};s.m.parseQueueWork=new Set();
+ const pages={1:200,2:50,3:80,4:100,5:30},started=[],reads=[];let finish;const done=new Promise(resolve=>finish=resolve);
+ s.m.countMarkerPages=async task=>{reads.push(task.attachment.id);await new Promise(resolve=>setImmediate(resolve));return pages[task.attachment.id];};
+ s.m.processParseQueueTask=task=>{task.active=true;started.push(task.id);return done;};
+ const settings={...s.settings,markerConcurrency:4};
+ s.m.parseQueue=[1,2,3,4,5].map(id=>({id,kind:'parse',state:'queued',attachment:{id},settings}));
+ s.m.dispatchParseQueue();assert.deepEqual(started,[],'no book starts before the first one is counted');
+ for(let i=0;i<20;i++)await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(started,[1,2,3],'the 200-page book takes two slots, two more books start and two wait');
+ assert.deepEqual(reads,[1,2,3],'a book is counted only when a slot could take it');
+ s.m.parseQueue[0].markerSlots=1;s.m.dispatchParseQueue();
+ for(let i=0;i<20;i++)await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(started,[1,2,3,4],'a finished part frees its slot for the next book');
+ finish();
+});
+
+test('a resumed long PDF reserves slots for its unfinished parts without counting pages again',()=>{
+ const s=setup();
+ assert.equal(s.m.markerQueueSlots({markerState:{parts:[{result:{}},{},{},{}]}},2,true),2);
+ assert.equal(s.m.markerQueueSlots({markerState:{parts:[{result:{}},{result:{}},{}]}},4,true),1);
+ assert.equal(s.m.markerQueueSlots({markerPages:401},10,true),5);
+ assert.equal(s.m.markerQueueSlots({markerPages:0},4,true),1);
 });

@@ -957,6 +957,7 @@ test('a file its service cannot read fails alone and never blocks the rest of th
  const settings={parserService:'marker',markerSettings:{apiType:'local',baseURL:'http://marker.invalid'},defaultServices:{}};
  m.parseQueue=[{id:1,kind:'organize',attachment:files.get(1),settings:{...settings},state:'queued'}];m.parseQueueNextID=2;
  await m.enqueueDocumentTasks('parse',[{attachment:files.get(3)},{attachment:files.get(2)}],settings);
+ for(let i=0;i<20&&m.parseQueue.some(task=>task.state!=='failed');i++)await new Promise(resolve=>setImmediate(resolve));
  assert.deepEqual(parsed,[2]);
  assert.deepEqual(Array.from(m.parseQueue,task=>task.state),['failed','failed','failed']);
  assert.match(m.parseQueue[0].error,/不支持此文件格式：png/);assert.match(m.parseQueue[1].error,/不支持此文件格式：png/);assert.equal(m.parseQueue[2].error,'stop after dispatch');

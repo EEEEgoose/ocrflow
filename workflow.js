@@ -768,6 +768,11 @@ Object.assign(DocFlow, {
 		if(config.apiType==="cloud")return this.parseWithDatalab(attachment,settings,options);
 		let signal = options.signal, controller = this.createAbortController(), abort = () => controller.abort();
 		signal?.throwIfAborted(); signal?.addEventListener("abort", abort, {once:true});
+		// Whole files and parts of long PDFs share the OCR concurrency of one server; each running server job holds a slot.
+		let release = null, limit = settings.markerConcurrency || 2;
+		let slot = () => this.acquireMarkerSlot(base, limit, controller.signal, () => options.onStatus?.({phase:"等待识别名额", displayText:"等待识别名额"}));
+		// The queue reserves this many slots for the document: one per unfinished part, up to the limit.
+		let reserve = parts => options.onStatus?.({markerSlots:this.markerSlotsFor(parts, 0, limit)});
 		let headers = config.token ? {Authorization:`Bearer ${config.token}`} : {};
 		let request = (path, extra = {}, ownController = controller) => this.withTimeout(() => OCRFlowMarker.request(base + path,
 			{headers, signal:ownController.signal, ...extra}), settings.timeoutMS || 1200000, "Marker 请求").catch(error => { if (error.name === "TimeoutError") ownController.abort(); throw error; });
@@ -779,6 +784,10 @@ Object.assign(DocFlow, {
 			if (work.parts && work.key !== key) { delete work.parts; jobID = null; }
 			let partStatus = () => work.parts ? {parts:work.parts.map(part => ({name:`第 ${part.start + 1}–${part.end} 页`, start:part.start + 1, end:part.end,
 				state:part.result ? "done" : part.state || "queued", completed:part.result ? part.end - part.start : part.completed || 0, total:part.end - part.start}))} : {};
+			let partProgress = () => {
+				let completed = work.parts.reduce((sum, part) => sum + (part.result ? part.end - part.start : part.completed || 0), 0);
+				return completed ? {completed, total:work.totalPages, unit:"页"} : null;
+			};
 			let readJob = async (path, id = jobID) => {
 				for(let attempt=0;;attempt++) {
 					try { return await request(path); }
@@ -802,7 +811,7 @@ Object.assign(DocFlow, {
 				let submitJobID=Array.from(win.crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("");
 				form.append("job_id", submitJobID);
 				// A part records its ID first, so a resumed task can ask whether the server received it.
-				if (part) { Object.assign(part, {submitJobID, state:"uploading"}); delete part.jobID; await options.checkpoint?.(); }
+				if (part) { Object.assign(part, {submitJobID, state:"uploading", completed:0}); delete part.jobID; await options.checkpoint?.(); }
 				options.onStatus?.({phase:"提交 Marker 任务",stage:"uploading",submitJobID,displayText:text});
 				// Collect the task ID even if cancellation is requested during submission, then cancel that exact server job.
 				let created;
@@ -812,7 +821,7 @@ Object.assign(DocFlow, {
 				return created;
 			};
 			let wait = async (job, id, pages, part = null) => {
-				let path = `/v1/parse/jobs/${encodeURIComponent(id)}`, started = Date.now(), offset = part?.start || 0;
+				let path = `/v1/parse/jobs/${encodeURIComponent(id)}`, started = Date.now();
 				let label = part ? `第 ${part.index + 1}/${work.parts.length} 部分（第 ${part.start + 1}–${part.end} 页）：` : "";
 				for (;;) {
 					let progress = job.progress?.total > 0 ? job.progress : {completed:0,total:pages,unit:"页"};
@@ -820,8 +829,7 @@ Object.assign(DocFlow, {
 					if (job.status === "queued") detail = `服务端排队中，等待前面的文档处理完成；本文件尚未开始识别${progress.total ? `（${progress.total} 页）` : ""}；任务 ${id}`;
 					else if (progress.total) detail += `；${progress.completed}/${progress.total} 页`;
 					if (part) Object.assign(part, {state:job.status === "queued" ? "pending" : "running", completed:progress.completed || 0});
-					let pageProgress = job.status !== "queued" && progress.total ? (part ? {completed:offset + progress.completed, total:work.totalPages, unit:"页"} : progress)
-						: offset ? {completed:offset, total:work.totalPages, unit:"页"} : null;
+					let pageProgress = part ? partProgress() : job.status !== "queued" && progress.total ? progress : null;
 					options.onStatus?.({phase:"Marker · " + (job.status === "queued" ? "queued" : job.stage || job.status),displayText:label + detail,jobID:id,pageProgress,...partStatus()});
 					signal?.throwIfAborted();
 					if (job.status === "completed") break;
@@ -835,11 +843,18 @@ Object.assign(DocFlow, {
 				let response = await readJob(path + "/result", id); signal?.throwIfAborted();
 				return {job, response};
 			};
-			// Long PDFs go to the server as parts, one at a time; finished parts survive failures and restarts.
+			// Long PDFs go to the server as parts, up to the OCR concurrency at a time; finished parts survive failures and restarts.
 			let runParts = async pdf => {
-				for (let part of work.parts) {
-					if (part.result) continue;
-					signal?.throwIfAborted();
+				let source = pdf ? Promise.resolve(pdf) : null, failure = null;
+				let readPDF = () => source ||= (async () => {
+					options.onStatus?.({phase:"读取 Marker PDF", displayText:"读取 PDF，准备分部分上传"});
+					let loaded = (await this.loadPDFForParsing(await IOUtils.read(await attachment.getFilePath()), options)).pdf; signal?.throwIfAborted();
+					return loaded;
+				})();
+				reserve(work.parts);
+				let runPart = async part => {
+					let free = await slot();
+					try {
 					let job = null, id = null;
 					for (let candidate of [part.jobID, part.submitJobID]) {
 						if (!candidate || job) continue;
@@ -847,15 +862,10 @@ Object.assign(DocFlow, {
 						catch (error) { if (error.status !== 404) throw error; }
 					}
 					if (!job || ["failed", "canceled"].includes(job.status)) {
-						if (!pdf) {
-							options.onStatus?.({phase:"读取 Marker PDF", displayText:"读取 PDF，准备分部分上传"});
-							pdf = (await this.loadPDFForParsing(await IOUtils.read(await attachment.getFilePath()), options)).pdf; signal?.throwIfAborted();
-						}
-						let piece = await this.getPDFLibrary().PDFDocument.create();
-						for (let page of await piece.copyPages(pdf, pdf.getPageIndices().slice(part.start, part.end))) piece.addPage(page);
+						let whole = await readPDF(), piece = await this.getPDFLibrary().PDFDocument.create();
+						for (let page of await piece.copyPages(whole, whole.getPageIndices().slice(part.start, part.end))) piece.addPage(page);
 						let name = (attachment.attachmentFilename || "document.pdf").replace(/\.pdf$/i, "") + `-pages-${part.start + 1}-${part.end}.pdf`;
-						job = await submit(await piece.save(), name, `正在上传第 ${part.start + 1}–${part.end} 页（共 ${work.totalPages} 页）`,
-							part.start ? {completed:part.start, total:work.totalPages, unit:"页"} : null, part);
+						job = await submit(await piece.save(), name, `正在上传第 ${part.start + 1}–${part.end} 页（共 ${work.totalPages} 页）`, partProgress(), part);
 						id = job.job_id;
 					}
 					part.jobID = id;
@@ -864,14 +874,20 @@ Object.assign(DocFlow, {
 					let {response} = await wait(job, id, part.end - part.start, part);
 					part.result = {...this.markerPiece(response, part.start), rawFile:{name:`part-${part.index + 1}-response.json`, text:JSON.stringify(response)}};
 					part.state = "done";
+					reserve(work.parts);
 					await options.checkpoint?.();
-				}
+					} finally { free(); }
+				};
+				// The first failure stops the other parts' polling; their server jobs stay recorded for a retry.
+				try { await this.mapAIWork(work.parts.filter(part => !part.result), limit, part => runPart(part).catch(error => { failure ||= error; controller.abort(); throw error; }), signal); }
+				catch (error) { throw failure || error; }
 				let result = this.markerResult(work.parts.map(part => part.result), work.totalPages);
 				delete work.parts;
 				return result;
 			};
 			if (work.parts) return await runParts(null);
 			if (jobID) {
+				release = await slot();
 				try { job = await readJob(`/v1/parse/jobs/${encodeURIComponent(jobID)}`); }
 				catch (error) { if (error.status !== 404) throw error; }
 				if (!job || ["failed", "canceled"].includes(job.status)) jobID = null;
@@ -883,8 +899,10 @@ Object.assign(DocFlow, {
 				if (total > this.markerPartPages) {
 					Object.assign(work, {key, totalPages:total, parts:[]});
 					for (let start = 0; start < total; start += this.markerPartPages) work.parts.push({index:work.parts.length, start, end:Math.min(total, start + this.markerPartPages)});
+					release?.(); release = null;
 					return await runParts(prepared.pdf);
 				}
+				release ||= await slot();
 				job = await submit(bytes, attachment.attachmentFilename || "document.pdf", `正在上传整份 PDF（${total} 页）`, {completed:0,total,unit:"页"});
 				jobID = job.job_id;
 			}
@@ -893,7 +911,35 @@ Object.assign(DocFlow, {
 			let done = await wait(job, jobID, total);
 			return this.markerResult([{...this.markerPiece(done.response, 0), rawFile:{name:"response.json",text:JSON.stringify(done.response)}}], done.job.progress?.total || total);
 		} catch (error) { controller.abort(); throw error; }
-		finally { signal?.removeEventListener("abort",abort); }
+		finally { release?.(); signal?.removeEventListener("abort",abort); }
+	},
+
+	// Grants Marker job slots in request order; a slot freed by one document goes to the next waiting part or file.
+	acquireMarkerSlot(base, limit, signal, onWait) {
+		signal?.throwIfAborted();
+		let pools = this.markerSlotPools ||= new Map(), pool = pools.get(base);
+		if (!pool) pools.set(base, pool = {active:0, waiting:[]});
+		let pump = () => {
+			while (pool.waiting.length && pool.active < pool.waiting[0].limit) {
+				let entry = pool.waiting.shift(), freed = false;
+				entry.signal?.removeEventListener("abort", entry.abort); pool.active++;
+				entry.resolve(() => { if (freed) return; freed = true; pool.active--; pump(); });
+			}
+			if (!pool.active && !pool.waiting.length && pools.get(base) === pool) pools.delete(base);
+		};
+		return new Promise((resolve, reject) => {
+			let entry = {resolve, signal, limit};
+			entry.abort = () => { pool.waiting.splice(pool.waiting.indexOf(entry), 1); reject(signal.reason); pump(); };
+			signal?.addEventListener("abort", entry.abort, {once:true});
+			pool.waiting.push(entry); pump();
+			if (pool.waiting.includes(entry)) onWait?.();
+		});
+	},
+
+	// Slots a Marker document needs: one per unfinished part of a long PDF, up to the limit; otherwise one.
+	markerSlotsFor(parts, pages, limit) {
+		let count = parts ? parts.filter(part => !part.result).length : Math.ceil(pages / this.markerPartPages);
+		return Math.max(1, Math.min(limit, count > 1 ? count : 1));
 	},
 
 	// Longer PDFs are sent to a self-hosted Marker server as parts of this many pages.

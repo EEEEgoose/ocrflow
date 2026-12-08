@@ -449,23 +449,30 @@ DocFlow = {
 			: task.kind === "outline" ? "已终止大纲任务；已发送的 LLM 请求可能继续在服务端运行"
 			: settings.apiMode === "cloud" ? "客户端已终止；已提交的云端任务可能继续运行" : "已终止，未提交新的解析任务";
 		if (!task.started && !jobID) detail = "已终止，任务尚未开始处理";
+		// Parts of a long PDF can run at the same time; each unfinished one is cancelled.
+		let targets = jobID || uploadID ? [{id:jobID || uploadID, upload:!jobID}] : [];
+		let parts = settings.parserService === "marker" ? (task.markerStateB?.parts || task.markerState?.parts)?.filter(part => !part.result && (part.jobID || part.submitJobID)) : null;
+		if (parts?.length) targets = parts.map(part => ({id:part.jobID || part.submitJobID, upload:!part.jobID}));
 		if (settings.parserService === "marker" && (settings.markerSettings||this.getMarkerSettings()).apiType==="cloud") {
 			detail=jobID?`已停止本地等待；Datalab 云端任务可能继续处理。任务 ${jobID} 保留，可重新处理以继续查询。`:"已停止等待 Datalab；提交中尚未返回任务 ID 时无法确认云端接收状态";
 		}
-		else if (settings.parserService === "marker" && (jobID || uploadID)) {
+		else if (settings.parserService === "marker" && targets.length) {
 			let config = settings.markerSettings || this.getMarkerSettings(), controller = this.createAbortController();
 			let base = OCRFlowMarker.baseURL(config.baseURL), headers = config.token ? {Authorization:`Bearer ${config.token}`} : {};
-			let timer = setTimeout(() => controller.abort(), 30000);
+			let timer = setTimeout(() => controller.abort(), 30000), details = [];
 			try {
-				try {
-					let job = await OCRFlowMarker.request(base + `/v1/parse/jobs/${encodeURIComponent(jobID || uploadID)}`, {method:"DELETE",signal:controller.signal,headers});
-					if (!["canceled","completed","failed"].includes(job.status)) throw new Error("Marker 未确认任务终止");
-					detail = job.status === "canceled" ? "Marker 服务端任务已终止" : `Marker 任务已结束（${job.status}），已停止后续处理`;
-				} catch (error) {
-					if (!uploadID || error.status !== 404) throw error;
-					detail = await OCRFlowMarker.acceptsJobID(base, headers, controller.signal) ? "已终止；Marker 服务端未收到完整文件，没有创建任务"
-						: "客户端已终止；当前 Marker 服务端不支持按客户端任务 ID 取消，无法确认是否已接收文件，请在 Marker 服务端检查";
+				for (let target of targets) {
+					try {
+						let job = await OCRFlowMarker.request(base + `/v1/parse/jobs/${encodeURIComponent(target.id)}`, {method:"DELETE",signal:controller.signal,headers});
+						if (!["canceled","completed","failed"].includes(job.status)) throw new Error("Marker 未确认任务终止");
+						details.push(job.status === "canceled" ? "Marker 服务端任务已终止" : `Marker 任务已结束（${job.status}），已停止后续处理`);
+					} catch (error) {
+						if (!target.upload || error.status !== 404) throw error;
+						details.push(await OCRFlowMarker.acceptsJobID(base, headers, controller.signal) ? "已终止；Marker 服务端未收到完整文件，没有创建任务"
+							: "客户端已终止；当前 Marker 服务端不支持按客户端任务 ID 取消，无法确认是否已接收文件，请在 Marker 服务端检查");
+					}
 				}
+				detail = details.includes("Marker 服务端任务已终止") ? "Marker 服务端任务已终止" : details.at(-1);
 			} catch (error) { task.cancelFailed=true;task.error=error.message;detail="Marker 取消未确认，可重试终止"; }
 			finally { clearTimeout(timer); }
 		}
@@ -571,8 +578,27 @@ DocFlow = {
 		return item ? this.parentForDocument?.(item)?.id || task.parentItem?.id || item.id : null;
 	},
 
+	// Slots a Marker document takes in the queue; a long PDF's page count is read once before it may start.
+	markerQueueSlots(task, limit, count = false) {
+		if (task.markerSlots != null) return task.markerSlots;
+		if (task.markerState?.parts) return this.markerSlotsFor(task.markerState.parts, 0, limit);
+		if (task.markerPages != null) return this.markerSlotsFor(null, task.markerPages, limit);
+		if (!count) return 1;
+		task.markerPagesPromise ||= this.countMarkerPages(task).then(pages => { task.markerPages = pages; task.markerPagesPromise = null; this.dispatchParseQueue(); });
+		return null;
+	},
+
+	async countMarkerPages(task) {
+		try {
+			if (this.documentExtension(task.attachment) !== "pdf") return 0;
+			let bytes = await IOUtils.read(await task.attachment.getFilePath());
+			return (await this.getPDFLibrary().PDFDocument.load(bytes, {ignoreEncryption:true, updateMetadata:false})).getPageCount();
+		} catch { return 0; }
+	},
+
 	dispatchParseQueue() {
 		if(this.parseQueueStopped)return;
+		let blocked = new Set();
 		for(let task of this.parseQueue) {
 			if(!["queued","waiting_dependency"].includes(task.state)||task.active)continue;
 			if (this.resolveTaskPrerequisites && !this.resolveTaskPrerequisites(task)) continue;
@@ -591,7 +617,11 @@ DocFlow = {
 			else if (paddle) limit = reader.paddleConcurrency || 2;
 			else if (documentService) limit = reader.markitdownConcurrency || 2;
 			if (cloud && active.filter(row => row.cloudRecognizing).length >= limit) continue;
-			if(active.filter(row=>this.parseQueueLane(row)===lane&&(!documentService||!row.ocrCompleted)).length>=limit)continue;
+			// A self-hosted Marker document counts the slots it reserves; later documents wait until its page count is known.
+			let localMarker = marker && (reader.markerSettings?.apiType || "local") !== "cloud";
+			if (blocked.has(lane)) continue;
+			if(active.filter(row=>this.parseQueueLane(row)===lane&&(!documentService||!row.ocrCompleted)).reduce((sum,row)=>sum+(localMarker?this.markerQueueSlots(row,limit):1),0)>=limit)continue;
+			if (localMarker && this.markerQueueSlots(task, limit, true) == null) { blocked.add(lane); continue; }
 			let work=this.processParseQueueTask(task).finally(()=>{
 				this.parseQueueWork.delete(work);this.dispatchParseQueue();
 			});
@@ -675,6 +705,7 @@ DocFlow = {
 		task.settings = this.recognitionSettingsFor(task.attachment, task.settings);
 		if (!task.parsedResult) {
 			task.ocrCompleted = false;
+			task.markerSlots = null;
 			task.cloudRecognizing = task.settings.parserService === "mineru" && task.settings.apiMode !== "local-v1";
 			task.displaySettings = task.settings.collationEnabled && ["pdf", "png", "jpg", "jpeg"].includes(this.documentExtension(task.attachment)) ? task.settings.readerA || task.settings : task.settings;
 			task.cancelSettings = task.displaySettings;
@@ -690,6 +721,8 @@ DocFlow = {
 				checkpoint: () => this.taskRecovery?.flush(),
 				signal: task.controller.signal,
 				onStatus: status => {
+					// A finished part may free a reserved Marker slot for the next document.
+					if ("markerSlots" in status) { task.markerSlots = status.markerSlots; this.dispatchParseQueue(); return; }
 					task.phase = status.phase || task.phase;
 					if (status.jobID) task.stage = "submitted"; else if (status.stage) task.stage = status.stage;
 					if ("jobID" in status) task.cancelJobID = task.jobID = status.jobID;

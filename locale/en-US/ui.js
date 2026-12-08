@@ -1093,6 +1093,8 @@ var OCRFlowEnglish = {
   "图片较多的书籍保存译文时不再长时间卡住。": " of books with many images no longer freeze Zotero while saving.",
   "Marker 长文档": "Long Marker documents",
   "自部署 Marker 按每 100 页分部分识别超过 100 页的 PDF；失败或重启后只重做未完成的部分。": " are recognized by self-hosted Marker in parts of 100 pages; after a failure or restart only unfinished parts run again.",
+  "Marker 并发": "Marker concurrency",
+  "自部署 Marker 的 OCR 并发数由所有文档共用，长 PDF 的各部分可同时识别，每部分占 1 个名额。": " on self-hosted Marker is shared by all documents; parts of a long PDF can run together, each taking one slot.",
   "EPUB 缺图": "Missing EPUB images",
   "“Agent 接入”改名为“MCP 服务”，并可查看连接过的客户端。": " replaces Agent access in Settings and lists the clients that have connected.",
   "书中个别图片链接失效时不再整本转换失败；正文照常保存，任务详情列出缺失的图片。": " no longer fail the whole conversion when an image link in the book is broken; the text is saved and the task details list the missing images.",
