@@ -350,3 +350,18 @@ test('a resumed long PDF reserves slots for its unfinished parts without countin
  assert.equal(s.m.markerQueueSlots({markerPages:401},10,true),5);
  assert.equal(s.m.markerQueueSlots({markerPages:0},4,true),1);
 });
+
+test('the pages per part setting decides when and how a long PDF is split',async()=>{
+ const s=partsSetup({pages:75}),settings={...s.settings,markerSettings:{...s.settings.markerSettings,partPages:30}};
+ const result=await s.m.parseWithMarker(s.attachment,settings,{markerState:{}});
+ assert.deepEqual(s.uploads.map(row=>row.count).sort(),[15,30,30]);
+ assert.deepEqual(Array.from(result.document.pages,page=>page.page),Array.from({length:75},(_,index)=>index+1));
+ const whole=partsSetup({pages:30});await whole.m.parseWithMarker(whole.attachment,settings,{markerState:{}});
+ assert.deepEqual(whole.uploads.map(row=>[row.count,row.name]),[[30,'scan.pdf']]);
+ assert.equal(s.m.markerQueueSlots({markerPages:100,settings:{markerSettings:{partPages:20}}},4,true),4);
+ assert.equal(s.m.markerQueueSlots({markerPages:100,settings:{markerSettings:{partPages:50}}},4,true),2);
+ assert.equal(s.m.markerQueueSlots({markerPages:100,settings:{}},4,true),1,'tasks queued before the setting keep 100 pages per part');
+ for(const [stored,expected] of [[undefined,100],[20,20],[0,100],[5000,1000],['abc',100]]){
+  s.prefs.set('extensions.docflow.marker.partPages',stored);assert.equal(s.m.getMarkerSettings('local').partPages,expected);
+ }
+});

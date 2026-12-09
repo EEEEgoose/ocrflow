@@ -184,3 +184,20 @@ test('manual and automatic completion responses share one result download',async
  const second=s.m.applyCloudRowResult(row,{state:'done',full_zip_url:'https://result.invalid'});
  assert.equal(downloads,1);release();await Promise.all([first,second]);assert.equal(finish,1);
 });
+
+test('an expired MinerU token asks for a new token instead of offering a retry',async()=>{
+ const body=JSON.stringify({traceId:'t',msgCode:'A0211',msg:'user token expired',data:null,success:false});
+ const s={context:{Headers,JSON}};vm.createContext(s.context);vm.runInContext(fs.readFileSync('docflow.js','utf8'),s.context);s.m=s.context.DocFlow;
+ s.context.fetch=async()=>({ok:false,status:401,text:async()=>body});
+ await assert.rejects(s.m.requestMineruJSON({url:settings.apiBaseURL+'/file-urls/batch',token:'old',method:'POST',body:{}}),
+  error=>error.name==='MineruAuthError'&&error.message==='MinerU Token 已过期，请在 OCRFlow 设置中更新 Token 后重试。');
+ s.context.fetch=async()=>({ok:false,status:401,text:async()=> 'Unauthorized'});
+ await assert.rejects(s.m.requestMineruJSON({url:settings.apiBaseURL+'/file-urls/batch',token:'bad'}),/MinerU Token 无效或无权访问/);
+ s.context.fetch=async()=>({ok:true,status:200,text:async()=>body});
+ await assert.rejects(s.m.requestMineruJSON({url:settings.apiBaseURL+'/extract-results/batch/1',token:'old'}),/MinerU Token 已过期/);
+ const t=setup();t.m.requestMineruJSON=async()=>{throw Object.assign(new Error('MinerU Token 已过期，请在 OCRFlow 设置中更新 Token 后重试。'),{name:'MineruAuthError',status:401});};
+ await assert.rejects(t.m.parseCloudDocument(await source(3),'book.pdf',1,settings,{cloudState:{}}),
+  error=>error.message==='MinerU Token 已过期，请在 OCRFlow 设置中更新 Token 后重试。');
+ const wrapped=t.m.wrapErrorWithParseStatus(vm.runInContext("Object.assign(new Error('MinerU Token 已过期'),{name:'MineruAuthError'})",t.context),{phase:'读取本地 PDF'});
+ assert(!wrapped.message.includes('当前状态'));
+});

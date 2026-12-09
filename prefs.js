@@ -37,6 +37,7 @@ pref("extensions.docflow.marker.token", "");
 pref("extensions.docflow.marker.mode", "balanced");
 pref("extensions.docflow.marker.forceOCR", false);
 pref("extensions.docflow.marker.concurrency", 2);
+pref("extensions.docflow.marker.partPages", 100);
 pref("extensions.docflow.marker.apiType", "local");
 pref("extensions.docflow.marker.cloud.url", "https://www.datalab.to/api/v1");
 pref("extensions.docflow.marker.cloud.token", "");

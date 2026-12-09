@@ -34,6 +34,7 @@ var DocFlowPreferences = {
 		{ id:"ocrflow-marker-mode", pref:"marker.mode", type:"string", defaultValue:"balanced" },
 		{ id:"ocrflow-marker-force-ocr", pref:"marker.forceOCR", type:"bool", defaultValue:false },
 		{ id:"ocrflow-marker-concurrency", pref:"marker.concurrency", type:"int", max:10, defaultValue:2 },
+		{ id:"ocrflow-marker-part-pages", pref:"marker.partPages", type:"int", max:1000, defaultValue:100 },
 		{ id:"ocrflow-paddle-concurrency", pref:"paddle.concurrency", type:"int", max:10, defaultValue:2 },
 		...["cloud", "local"].flatMap(mode => ["url", "token", "model"].map(name => ({ id: `ocrflow-paddle-${mode}-${name}`,
 			pref: `paddle.${mode}.${name}`, type: "string", defaultValue: name === "model" ? "PaddleOCR-VL-1.6" : name === "url" && mode === "cloud" ? "https://paddleocr.aistudio-app.com/api/v2/ocr" : "" }))),
@@ -538,6 +539,7 @@ var DocFlowPreferences = {
 						if (field.pref === "mineruConcurrency") throw new Error("MinerU 并发数须为 1–10 的整数。");
 						if (field.pref === "markitdownConcurrency") throw new Error("MarkItDown 并发数须为 1–10 的整数。");
 						if (field.pref === "paddle.concurrency") throw new Error("PaddleOCR 并发数须为 1–10 的整数。");
+						if (field.pref === "marker.partPages") throw new Error("Marker 分部分页数须为 1–1000 的整数，建议 20–100。");
 						throw new Error(field.pref === "marker.concurrency" ? "Marker 并发数须为 1–10 的整数。" : "数值须为正整数；任务等待上限可为 0。");
 					}
 				}

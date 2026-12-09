@@ -582,7 +582,7 @@ DocFlow = {
 	markerQueueSlots(task, limit, count = false) {
 		if (task.markerSlots != null) return task.markerSlots;
 		if (task.markerState?.parts) return this.markerSlotsFor(task.markerState.parts, 0, limit);
-		if (task.markerPages != null) return this.markerSlotsFor(null, task.markerPages, limit);
+		if (task.markerPages != null) return this.markerSlotsFor(null, task.markerPages, limit, (task.settings?.readerA || task.settings)?.markerSettings?.partPages);
 		if (!count) return 1;
 		task.markerPagesPromise ||= this.countMarkerPages(task).then(pages => { task.markerPages = pages; task.markerPagesPromise = null; this.dispatchParseQueue(); });
 		return null;
@@ -820,7 +820,7 @@ DocFlow = {
 	},
 
 	wrapErrorWithParseStatus(error, statusContext) {
-		if (error instanceof Error && error.message.includes("当前状态:")) {
+		if (error instanceof Error && (error.message.includes("当前状态:") || error.name === "MineruAuthError")) {
 			return error;
 		}
 		let baseMessage = error instanceof Error ? error.message : String(error);
@@ -1266,18 +1266,22 @@ DocFlow = {
 		
 		let response = await fetch(url, requestOptions);
 		let responseText = await response.text();
+		let data = null, parsed = false;
+		try { data = JSON.parse(responseText); parsed = true; } catch (_e) {}
+		// A rejected token fails every retry, so it asks for a new token instead of offering a retry.
+		if (response.status === 401 || data?.msgCode === "A0211") {
+			let error = new Error(data?.msgCode === "A0211" ? "MinerU Token 已过期，请在 OCRFlow 设置中更新 Token 后重试。" : "MinerU Token 无效或无权访问，请在 OCRFlow 设置中检查 Token 后重试。");
+			error.name = "MineruAuthError";
+			error.status = response.status;
+			throw error;
+		}
 		if (!response.ok) {
 			let error = new Error(`MinerU API 请求失败 ${response.status}: ${responseText.slice(0, 500)}`);
 			error.status = response.status;
 			throw error;
 		}
-		
-		try {
-			return JSON.parse(responseText);
-		}
-		catch (_e) {
-			throw new Error(`MinerU API 返回的 JSON 无法解析: ${responseText.slice(0, 500)}`);
-		}
+		if (!parsed) throw new Error(`MinerU API 返回的 JSON 无法解析: ${responseText.slice(0, 500)}`);
+		return data;
 	},
 	
 

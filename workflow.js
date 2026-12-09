@@ -759,7 +759,8 @@ Object.assign(DocFlow, {
 		let read = name => this.getPref(this.PREF_BRANCH + "marker." + name, true);
 		if((apiType || read("apiType"))==="cloud")return {apiType:"cloud",baseURL:String(read("cloud.url")||"https://www.datalab.to/api/v1").trim(),token:String(read("cloud.token")||"").trim(),mode:read("cloud.mode")||"balanced"};
 		return {apiType:"local",baseURL:String(read("url") || "").trim(), token:String(read("token") || "").trim().replace(/^Bearer\s+/i, ""),
-			mode:read("mode") || "balanced", forceOCR:read("forceOCR") === true};
+			mode:read("mode") || "balanced", forceOCR:read("forceOCR") === true,
+			partPages:Math.min(1000, Math.max(1, parseInt(read("partPages"), 10) || this.markerPartPages))};
 	},
 
 	async parseWithMarker(attachment, settings, options = {}) {
@@ -896,9 +897,10 @@ Object.assign(DocFlow, {
 				options.onStatus?.({phase:"读取 Marker PDF", displayText:"读取整份 PDF，准备一次上传"});
 				let bytes = await IOUtils.read(await attachment.getFilePath()); signal?.throwIfAborted();
 				let prepared=await this.loadPDFForParsing(bytes,options);bytes=prepared.bytes;total=prepared.pdf.getPageCount();signal?.throwIfAborted();
-				if (total > this.markerPartPages) {
+				let partPages = config.partPages || this.markerPartPages;
+				if (total > partPages) {
 					Object.assign(work, {key, totalPages:total, parts:[]});
-					for (let start = 0; start < total; start += this.markerPartPages) work.parts.push({index:work.parts.length, start, end:Math.min(total, start + this.markerPartPages)});
+					for (let start = 0; start < total; start += partPages) work.parts.push({index:work.parts.length, start, end:Math.min(total, start + partPages)});
 					release?.(); release = null;
 					return await runParts(prepared.pdf);
 				}
@@ -937,12 +939,12 @@ Object.assign(DocFlow, {
 	},
 
 	// Slots a Marker document needs: one per unfinished part of a long PDF, up to the limit; otherwise one.
-	markerSlotsFor(parts, pages, limit) {
-		let count = parts ? parts.filter(part => !part.result).length : Math.ceil(pages / this.markerPartPages);
+	markerSlotsFor(parts, pages, limit, partPages = this.markerPartPages) {
+		let count = parts ? parts.filter(part => !part.result).length : Math.ceil(pages / (partPages || this.markerPartPages));
 		return Math.max(1, Math.min(limit, count > 1 ? count : 1));
 	},
 
-	// Longer PDFs are sent to a self-hosted Marker server as parts of this many pages.
+	// Longer PDFs are sent to a self-hosted Marker server as parts of this many pages unless the settings choose another size.
 	markerPartPages: 100,
 
 	// One Marker result with its page numbers moved to the part's place in the whole PDF.

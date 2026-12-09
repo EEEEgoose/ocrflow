@@ -89,6 +89,8 @@ Object.assign(DocFlow, {
 		let settled = await Promise.allSettled(waiting);
 		context.signal?.throwIfAborted();
 		let failures = settled.filter(row=>row.status === "rejected");
+		let auth = failures.find(row => row.reason?.name === "MineruAuthError");
+		if (auth) throw auth.reason;
 		if (failures.length) throw Error(`${failures.length} 个切片未完成，可重试：${failures[0].reason.message}`);
 		let result = this.mergeCloudParts(parts, work.totalPages);
 		if(!/\.pdf$/i.test(fileName)) {

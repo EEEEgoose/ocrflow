@@ -220,6 +220,8 @@
 				<html:label for="ocrflow-marker-mode">识别模式</html:label><html:select id="ocrflow-marker-mode"><html:option value="balanced">Balanced · 高质量</html:option><html:option value="fast">Fast · 快速</html:option></html:select>
 			</html:div>
 			<html:label class="mineru-check"><html:input id="ocrflow-marker-force-ocr" type="checkbox"/>强制重新 OCR（用于文字层质量较差的 PDF）</html:label>
+			<html:div class="mineru-grid"><html:label for="ocrflow-marker-part-pages">分部分页数</html:label><html:input id="ocrflow-marker-part-pages" type="number" min="1" max="1000" step="1" value="100"/></html:div>
+			<html:p class="mineru-help">超过此页数的 PDF 按此页数拆成若干部分提交，最后合并为一份结果。建议设为 20–100：数值越小，各部分完成越快、并发越充分，失败后重做的页数越少；数值越大，提交次数越少。默认 100。</html:p>
 			</html:div>
 <html:div id="ocrflow-marker-cloud-fields" hidden="hidden"><html:p class="mineru-help">文件将上传至 Datalab，使用 Convert API。停止等待不代表取消云端处理；在线接口未提供真实页完成数时只显示处理状态。连接测试不提交计费文档。</html:p><html:div class="mineru-grid">
 <html:label for="ocrflow-datalab-url">Datalab API 地址</html:label><html:input id="ocrflow-datalab-url" type="url" placeholder="https://www.datalab.to/api/v1"/>
